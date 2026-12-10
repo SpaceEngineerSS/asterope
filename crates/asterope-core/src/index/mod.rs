@@ -3,16 +3,22 @@
 
 pub mod blob;
 
-use alloc::borrow::Cow;
+#[cfg(feature = "alloc")]
 use alloc::vec;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+use crate::bytes::{Scrub, ScrubStatus};
+#[cfg(feature = "alloc")]
 use crate::camera::Camera;
+#[cfg(feature = "alloc")]
 use crate::catalog::Catalog;
 use crate::error::AsteropeError;
-use crate::math::{ceil, cos, sin, Vec3};
+use crate::math::Vec3;
+#[cfg(feature = "alloc")]
+use crate::math::{ceil, cos, sin};
 
-use blob::Layout;
+use blob::{Check, Layout};
 pub use blob::{IndexView, PairRange};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +51,7 @@ pub struct IndexConfig {
     pub max_pairs: usize,
 }
 
+#[cfg(feature = "alloc")]
 impl IndexConfig {
     /// Settings that put about `stars_per_field` catalog stars on the sensor
     /// on average and index every separation up to the frame diagonal.
@@ -74,21 +81,44 @@ impl IndexConfig {
 /// from bytes that were written ahead of time and are searched in place.
 #[derive(Clone, Debug)]
 pub struct PairIndex<'a> {
-    bytes: Cow<'a, [u8]>,
+    bytes: Bytes<'a>,
     layout: Layout,
 }
 
+/// The bytes of an index: lent, or held on the heap.
+#[derive(Clone, Debug)]
+enum Bytes<'a> {
+    Lent(&'a [u8]),
+    #[cfg(feature = "alloc")]
+    Held(Vec<u8>),
+}
+
+impl Bytes<'_> {
+    fn get(&self) -> &[u8] {
+        match self {
+            Bytes::Lent(bytes) => bytes,
+            #[cfg(feature = "alloc")]
+            Bytes::Held(bytes) => bytes,
+        }
+    }
+}
+
 /// One k-vector bin per this many pairs.
+#[cfg(feature = "alloc")]
 const K_VECTOR_STRIDE: usize = 4;
+#[cfg(feature = "alloc")]
 const MAX_INDEX_STARS: usize = 4_000_000;
+#[cfg(feature = "alloc")]
 const BLEND_MAGNITUDE_SPAN: f64 = 3.0;
 
+#[cfg(feature = "alloc")]
 fn chord(angle: f64) -> f64 {
     2.0 * sin(0.5 * angle)
 }
 
 /// Marks stars that have a neighbor within `radius` no more than
 /// `BLEND_MAGNITUDE_SPAN` magnitudes fainter.
+#[cfg(feature = "alloc")]
 fn blended(catalog: &Catalog, count: usize, radius: f64) -> Vec<bool> {
     let stars = catalog.stars();
     let mut order: Vec<u32> = (0..stars.len() as u32).collect();
@@ -129,6 +159,7 @@ fn blended(catalog: &Catalog, count: usize, radius: f64) -> Vec<bool> {
     flags
 }
 
+#[cfg(feature = "alloc")]
 impl PairIndex<'static> {
     pub fn build(
         catalog: &Catalog,
@@ -206,9 +237,9 @@ impl PairIndex<'static> {
 
         let (k, slope, intercept) = build_k_vector(&pairs);
         let bytes = blob::encode(&stars, &pairs, &k, slope, intercept, config);
-        let layout = Layout::parse(&bytes, false)?;
+        let layout = Layout::parse(&bytes, Check::Header)?;
         Ok(PairIndex {
-            bytes: Cow::Owned(bytes),
+            bytes: Bytes::Held(bytes),
             layout,
         })
     }
@@ -237,33 +268,70 @@ impl<'a> PairIndex<'a> {
     /// Reads an index written by [`PairIndex::as_bytes`] without copying it.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<PairIndex<'a>, AsteropeError> {
         Ok(PairIndex {
-            layout: Layout::parse(bytes, true)?,
-            bytes: Cow::Borrowed(bytes),
+            layout: Layout::parse(bytes, Check::Whole)?,
+            bytes: Bytes::Lent(bytes),
         })
+    }
+
+    /// Like [`PairIndex::from_bytes`], and refuses an index whose header
+    /// carries no check of its own.
+    pub fn from_bytes_strict(bytes: &'a [u8]) -> Result<PairIndex<'a>, AsteropeError> {
+        Ok(PairIndex {
+            layout: Layout::parse(bytes, Check::Strict)?,
+            bytes: Bytes::Lent(bytes),
+        })
+    }
+
+    /// Reads every record again and compares with the check the index was
+    /// stored with: `Err` when a bit has changed since it was opened.
+    pub fn scrub(&self) -> Result<(), AsteropeError> {
+        Layout::parse(self.bytes.get(), Check::Whole).map(|_| ())
+    }
+
+    /// The same check of the records a piece at a time: reads up to
+    /// `budget` bytes and says whether the pass is finished.
+    pub fn scrub_step(&self, state: &mut Scrub, budget: usize) -> ScrubStatus {
+        let bytes = self.bytes.get();
+        match state.step(self.layout.payload(bytes), self.layout.checksum, budget) {
+            ScrubStatus::Clean if Layout::parse(bytes, Check::Header).is_err() => {
+                ScrubStatus::Corrupt
+            }
+            status => status,
+        }
+    }
+
+    /// Most pairs whose separations lie within any span of `width`
+    /// radians: what one range search can return at the most.
+    pub fn most_pairs_within(&self, width: f64) -> usize {
+        self.view().most_pairs_within(width)
     }
 
     /// Like [`PairIndex::from_bytes`] but skips the checksum pass over the
     /// whole index, for storage whose integrity is checked elsewhere.
     pub fn from_bytes_unverified(bytes: &'a [u8]) -> Result<PairIndex<'a>, AsteropeError> {
         Ok(PairIndex {
-            layout: Layout::parse(bytes, false)?,
-            bytes: Cow::Borrowed(bytes),
+            layout: Layout::parse(bytes, Check::Header)?,
+            bytes: Bytes::Lent(bytes),
         })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.get()
     }
 
+    #[cfg(feature = "alloc")]
     pub fn into_owned(self) -> PairIndex<'static> {
         PairIndex {
-            bytes: Cow::Owned(self.bytes.into_owned()),
+            bytes: Bytes::Held(match self.bytes {
+                Bytes::Lent(bytes) => bytes.to_vec(),
+                Bytes::Held(bytes) => bytes,
+            }),
             layout: self.layout,
         }
     }
 
     pub fn view(&self) -> IndexView<'_> {
-        self.layout.view(&self.bytes)
+        self.layout.view(self.bytes.get())
     }
 
     pub fn star_count(&self) -> usize {
@@ -305,6 +373,7 @@ impl<'a> PairIndex<'a> {
 /// `k[i]` counts the sorted values not exceeding the line `z(i) = slope * i + intercept`,
 /// which runs from just below the smallest value to just above the largest
 /// in one step per `K_VECTOR_STRIDE` values.
+#[cfg(feature = "alloc")]
 fn build_k_vector(pairs: &[Pair]) -> (Vec<u32>, f64, f64) {
     let n = pairs.len();
     let (Some(first), Some(last)) = (pairs.first(), pairs.last()) else {

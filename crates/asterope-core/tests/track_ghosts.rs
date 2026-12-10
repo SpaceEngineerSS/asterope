@@ -11,7 +11,7 @@ use asterope_core::rng::Rng;
 use asterope_core::sim::{simulate, SensorModel};
 use asterope_core::track::{propagate, TrackConfig, TrackEvent};
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 /// Brightness of the leftover image relative to the frame.
 const GHOST: f64 = 0.45;
 

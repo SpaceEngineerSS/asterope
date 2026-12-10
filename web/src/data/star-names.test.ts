@@ -12,7 +12,7 @@ const RECORD = 24;
 
 /** `hip -> { mag, ra, dec }` read straight from the shipped catalog. */
 function readCatalog(): Map<number, { mag: number; raDeg: number; decDeg: number }> {
-  const bytes = readFileSync(fileURLToPath(new URL('../../../data/hip65.astc', import.meta.url)));
+  const bytes = readFileSync(fileURLToPath(new URL('../../../crates/asterope-catalog/data/hip65.astc', import.meta.url)));
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const stars = new Map<number, { mag: number; raDeg: number; decDeg: number }>();
   for (let offset = HEADER; offset + RECORD <= bytes.byteLength; offset += RECORD) {

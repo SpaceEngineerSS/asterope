@@ -9,8 +9,10 @@
 //! time, in the ICRS axes; none of this is an ephemeris for pointing at the
 //! bodies. `tests/solar_system.rs` states how far each is from ERFA.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+#[cfg(feature = "alloc")]
 use crate::catalog::Star;
 use crate::math::{abs, atan, atan2, cos, log10, sin, sqrt, tan, Vec3, DEG};
 
@@ -279,6 +281,7 @@ pub const PLANET_ID_BASE: u32 = 0x7fff_ff00;
 
 /// The planets brighter than `mag_limit`, as stars a simulator can draw.
 /// No catalog holds them, so a solver meets them as bright unknown objects.
+#[cfg(feature = "alloc")]
 pub fn planets_as_stars(jd_tt: f64, mag_limit: f64) -> Vec<Star> {
     PLANETS
         .iter()

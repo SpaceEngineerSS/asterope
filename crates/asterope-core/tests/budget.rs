@@ -82,7 +82,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Usage) {
     (value, usage)
 }
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const FOV_DEG: f64 = 14.0;
 const FRAMES: u64 = 12;
 

@@ -20,7 +20,7 @@ use asterope_ffi::{
     AsteropeAided,
 };
 
-const SKY: &[u8] = include_bytes!("../../../data/hip65.astc");
+const SKY: &[u8] = asterope_catalog::HIP65;
 const CATALOG: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
 const INDEX: &[u8] = include_bytes!("../../../data/flight-14deg.asti");
 

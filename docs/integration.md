@@ -52,7 +52,7 @@ says how weakly.
 ### 2. Build the index on the ground
 
 ```
-asterope build-index data/hip65.astc camera.asti \
+asterope build-index --builtin hip65 camera.asti \
     --fov 14 --width 1024 --height 1024 \
     --stars-per-field 16 --max-angle 9.85 \
     --catalog-out camera.astc
@@ -98,6 +98,38 @@ loop {
 `examples/embedded` is this, as a bare-metal image with a frame arena for a
 heap.
 
+**Rust, without an allocator.** With `default-features = false` the crate
+needs no allocator at all. The catalog is then read in place like the
+index, and a frame is solved in memory you lend once:
+
+```rust
+use asterope_core::flight::StarTracker;
+use asterope_core::scratch::{Scratch, ScratchParts};
+
+let mut tracker = StarTracker::in_place(camera, CATALOG, INDEX)?;
+let limits = tracker.limits();
+let layout = tracker.scratch_layout(&limits); // elements of each type
+let mut scratch = Scratch::from_parts(
+    ScratchParts { /* one slice for each type, as long as `layout` says */ },
+    camera.width,
+    camera.height,
+    &tracker.solver().detect,
+    &limits,
+)?;
+loop {
+    let fix = tracker.update_in(frame, dt, &mut scratch)?;
+    if let Some(q) = fix.attitude() {
+        // the matched stars are scratch.matches()
+    }
+}
+```
+
+The bits are those of `update`. A frame that needs more than was lent is
+refused with `OutOfScratch`; nothing is asked of an allocator, at start or
+later. With an allocator, `ScratchMemory::new(&layout)` sets the slices
+aside once, and `Scratch::growing()` is working memory that stops asking
+after the first few frames.
+
 **C and C++.** `cargo build --release -p asterope-ffi` produces a static and
 a shared library; the header is `crates/asterope-ffi/include/asterope.h`.
 
@@ -115,23 +147,56 @@ if (fix.solved) { /* fix.q[0..3], fix.ra_deg, fix.dec_deg, fix.roll_deg */ }
 
 The catalog bytes may be released after `asterope_tracker_new`; the index
 bytes must stay valid, and unchanged, until `asterope_tracker_free`. A
-tracker must not be used from two threads at once. The C library needs the
-Rust standard library and therefore an operating system; on bare metal use
-the Rust crate. `crates/asterope-ffi/examples/solve.c` is a complete program.
+tracker must not be used from two threads at once.
+`crates/asterope-ffi/examples/solve.c` is a complete program.
+
+**C on bare metal.** `asterope_tracker_new` needs an allocator and
+therefore an operating system. Firmware uses `asterope_tracker_init`
+instead, which builds the tracker in a buffer of yours and reads both
+tables where they are:
+
+```c
+#define ASTEROPE_BARE_METAL
+#include "asterope.h"
+
+static uint64_t arena[1536 * 1024 / 8];   /* asterope_tracker_size says how much */
+
+AsteropeTracker *tracker;
+asterope_tracker_init(arena, sizeof arena, &camera, catalog, catalog_len, index, index_len, &tracker);
+asterope_tracker_update(tracker, pixels, 1024 * 1024, dt, &fix);
+```
+
+Build the library for the target with
+
+```
+cargo build --release -p asterope-ffi --no-default-features \
+    --features bare-metal,panic-halt --target thumbv7em-none-eabihf
+```
+
+It is then `no_std`, contains no allocator, and brings a panic handler that
+halts (leave `panic-halt` out if your firmware has one). Both tables must
+stay valid and unchanged for as long as the tracker is used, and there is
+nothing to free. Every other function of the header works on a tracker
+made either way. `examples/bare-metal-c` is a complete firmware image for a
+Cortex-M7, run under QEMU in the tests; it has run on no hardware.
 
 ## What it costs
 
 Measured for the shipped index and catalog (`docs/validation.md`,
 section 7):
 
-| | 1024 x 1024 frame |
-|---|---|
-| Code, Cortex-M7, size-optimized | 64 kB |
-| Index and catalog in read-only storage | 558 kB + 142 kB |
-| Catalog decoded on the heap, once | 426 kB |
-| Working heap per frame, peak | 668 kB (detection); 40 kB (identification); 9 kB (tracking step) |
-| Allocations per frame | about 25 |
-| Frame buffer (yours) | 2 097 kB |
+| | 1024 x 1024 frame, on the heap | in lent memory |
+|---|---|---|
+| Code, Cortex-M7, size-optimized | 67 kB | 67 kB |
+| Index and catalog in read-only storage | 558 kB + 142 kB | 558 kB + 142 kB |
+| Catalog decoded on the heap, once | 426 kB | none: read in place |
+| Working memory per frame | 669 kB at the peak (detection); 54 kB (identification); 23 kB (tracking step) | 1 365 kB, lent once |
+| Allocations per frame | about 20 | none |
+| Frame buffer (yours) | 2 097 kB | 2 097 kB |
+
+The lent memory is larger than the heap's peak because it is sized for the
+worst frame the settings allow and not for a frame of the sky
+(`docs/validation.md`, section 25); `Limits` and `max_runs` set it.
 
 These are for a frame of the sky. Detection memory also grows with what is
 in the frame, by about 100 bytes for every run of bright pixels: a frame
@@ -139,17 +204,18 @@ with 2 % of hot pixels took 5.1 MB. `DetectConfig::max_runs` bounds it by
 refusing such a frame; at 8 192 the most any frame took was 1.8 MB, and
 the sky with 0.1 % of hot pixels still passed (`docs/validation.md`,
 section 24). Identification is bounded by its search budgets: a search
-that fails costs about three times one that succeeds, and no more memory.
+that fails costs about four times one that succeeds, and no more memory.
 
 Detection memory scales with the pixel count; the rest does not. Nothing is
 kept on the heap between frames except the catalog, so an arena that is
 reset after each frame works (it then has to hold the sum of a frame's
 allocations, about 1 MB).
 
-Time on a desktop processor, single thread: 8.0 ms detection and 0.1 ms
+Time on a desktop processor, single thread: 3.9 ms detection and 0.17 ms
 identification per frame; a tracking step replaces the identification. On an
-emulated Cortex-M7 a frame takes 113 million instructions and gives the same
-bits as the desktop (`docs/validation.md`, section 20). **There is no timing
+emulated Cortex-M7 a frame takes 43 million instructions on the heap and 40
+million in lent memory, and gives the same bits as the desktop
+(`docs/validation.md`, section 20). **There is no timing
 on a real microcontroller.** Detection is a few passes over the image in
 `f64` and integer arithmetic, and it dominates. A core without
 a double-precision floating-point unit (Cortex-M4F) runs the same code with
@@ -279,7 +345,7 @@ has to follow:
 
 | Field | Catalog | Stars | Index |
 |---|---|---|---|
-| 8 degrees and wider | `data/hip65.astc`, V 6.5 | 8 870 | 0.2 to 4 MB |
+| 8 degrees and wider | the built-in `hip65`, V 6.5 | 8 870 | 0.2 to 4 MB |
 | down to 4 degrees | `data/hip80.astc`, V 8 | 41 394 | 22 MB at 4 degrees |
 | down to 2 degrees | Hipparcos and Tycho-2 to V 9.5, built with `cargo run -p xtask -- build-tycho` | 212 470 | 146 MB at 2 degrees |
 
@@ -299,10 +365,34 @@ every bit of the shipped pair in turn, 40 896 of them, every flip was
 refused (`docs/validation.md`, section 22). An index also records the
 catalog it was built from and is refused against any other.
 
-The check is made once, when the files are opened. A bit that flips in
-memory afterwards is not noticed. A flipped bit in a frame is a hot pixel
-to the detector: 1 000 of them in a frame cost no lock in 60 frames and
-moved the attitude by 5.5 arcseconds at most.
+The check is made when the files are opened. A bit that flips in memory
+afterwards is found by `StarTracker::scrub` (`asterope_tracker_scrub`),
+which reads both tables again and compares them with their checks; in the
+test it found every one of 20 000 bits flipped in each table
+(`docs/validation.md`, section 26). `scrub_step` spreads the pass over the
+gaps between frames: the 700 kB of the shipped tables take 6 million
+instructions on the emulated Cortex-M7, a seventh of a frame. The scrub
+reports a changed table and repairs nothing; what to do then, a second
+copy or a reload, is the flight software's to decide.
+
+`StarTracker::in_place` and `asterope_tracker_init` refuse a table whose
+header carries no check of its own, as files written before the header
+check existed have it. `from_bytes` still accepts those.
+
+A flipped bit in a frame is a hot pixel to the detector: 1 000 of them in
+a frame cost no lock in 60 frames and moved the attitude by 5.5
+arcseconds at most.
+
+## The detector's own pattern
+
+A detector adds a dark level that differs from pixel to pixel, and some of
+its pixels are stuck. `preprocess::Preprocess` (`asterope_preprocess`)
+subtracts a dark frame and replaces listed pixels by the median of their
+good neighbors, in the frame buffer itself, before the frame is given to
+the tracker. A pattern strong enough to lose every frame is taken out to
+the count outside the listed pixels (`docs/validation.md`, section 27).
+The dark frame and the list are yours to measure, with the shutter closed
+and at the temperature of use.
 
 ## From Python
 
@@ -317,6 +407,8 @@ moved the attitude by 5.5 arcseconds at most.
 | A solution from the prediction that keeps under half of the last frame's matches, or matches under half of the brightest detections | a pattern search decides; the event is then `Acquired` |
 | Frame of the wrong length | `Err(InvalidFrame)` |
 | Damaged or mismatched catalog or index | `Err` from `StarTracker::from_bytes`, with the reason |
+| A table changed in memory | `Err` from `scrub`, naming the table |
+| A frame that needs more working memory than was lent | `Err(OutOfScratch)`; no attitude is reported for the frame |
 | Arithmetic corner cases, hostile bytes | error values; the core denies `unwrap`, `expect`, `panic!` and slice indexing, and is tested with corrupted and random inputs |
 
 The acceptance test bounds the probability that a reported solution is a
@@ -329,8 +421,9 @@ sensor before acting on a single frame.
 ## What has not been verified
 
 - No part of this has run on flight hardware or on a microcontroller. The
-  flight path runs on an emulated Cortex-M7 and gives the same bits as the
-  desktop; that is a statement about arithmetic and not about time.
+  flight path runs on an emulated Cortex-M7, in Rust and from C firmware,
+  with and without an allocator, and gives the same bits as the desktop;
+  that is a statement about arithmetic and not about time.
 - The real frames it has solved are from ground cameras: meteor cameras and
   a set of star tracker test frames taken from the ground. None is from
   orbit.

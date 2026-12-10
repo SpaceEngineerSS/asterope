@@ -20,7 +20,7 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let catalog_bytes = fs::read(root.join("data/flight-14deg.astc")).unwrap();
     let index_bytes = fs::read(root.join("data/flight-14deg.asti")).unwrap();
-    let sky = Catalog::parse(&fs::read(root.join("data/hip65.astc")).unwrap()).unwrap();
+    let sky = Catalog::parse(&fs::read(root.join("crates/asterope-catalog/data/hip65.astc")).unwrap()).unwrap();
     let camera = Camera::from_fov(1024, 1024, 14.0 * DEG).unwrap();
     let mut tracker = StarTracker::from_bytes(camera, &catalog_bytes, &index_bytes).unwrap();
 

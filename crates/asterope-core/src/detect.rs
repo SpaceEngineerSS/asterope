@@ -1,11 +1,12 @@
 //! Star detection: local background mesh, run-based connected components,
 //! false-star rejection and sub-pixel centroiding.
 
-use alloc::vec;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use crate::error::AsteropeError;
 use crate::math::{ceil, exp, floor, ln, sqrt};
+use crate::scratch::{DetectScratch, Scratch, Store};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
@@ -49,6 +50,7 @@ impl<'a> Frame<'a> {
 /// triangle in it is the mirror image of a real one, which the handedness
 /// check of the search turns away. Flip such a frame before solving it; the
 /// attitude found is then that of the flipped image.
+#[cfg(feature = "alloc")]
 pub fn mirrored(width: usize, pixels: &[u16]) -> Vec<u16> {
     let mut flipped = Vec::with_capacity(pixels.len());
     for row in pixels.chunks(width.max(1)) {
@@ -114,15 +116,31 @@ impl Default for DetectConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl DetectConfig {
+    /// Settings for a tracker that works in lent memory: the defaults, with
+    /// the runs of bright pixels limited to one for every 128 pixels and no
+    /// fewer than 8192, a few times what a sky frame holds. That bounds the
+    /// memory of detection at about a megabyte for a megapixel, where the
+    /// default allows forty.
+    pub fn flight(width: u32, height: u32) -> DetectConfig {
+        let pixels = (width as usize).saturating_mul(height as usize);
+        DetectConfig {
+            max_runs: (pixels / 128).max(8192),
+            ..DetectConfig::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RejectReason {
+    #[default]
     HotPixel,
     CosmicRay,
     TooLarge,
     Edge,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Detection {
     pub x: f64,
     pub y: f64,
@@ -156,7 +174,7 @@ impl Detection {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BlobShape {
     /// Major over minor axis of the intensity distribution.
     pub axis_ratio: f64,
@@ -164,7 +182,7 @@ pub struct BlobShape {
     pub core: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rejected {
     pub x: f64,
     pub y: f64,
@@ -185,6 +203,7 @@ pub struct DetectStats {
     pub stars: u32,
 }
 
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default)]
 pub struct DetectOutput {
     /// Accepted blobs ordered by `Detection::rank`, best pattern stars first.
@@ -193,12 +212,17 @@ pub struct DetectOutput {
     pub stats: DetectStats,
 }
 
-struct Mesh {
+struct Mesh<'m> {
     cols: usize,
     rows: usize,
     cell: usize,
-    level: Vec<f32>,
-    sigma: Vec<f32>,
+    level: &'m [f32],
+    sigma: &'m [f32],
+    /// For every column of the frame, the two knots it lies between and
+    /// how far it is from the first to the second.
+    lower: &'m [u32],
+    upper: &'m [u32],
+    t: &'m [f32],
 }
 
 /// Sigma-clipped mean and standard deviation of sorted samples.
@@ -238,11 +262,111 @@ fn clipped_stats(sorted: &[u16]) -> (f32, f32) {
     (center as f32, spread as f32)
 }
 
-fn median3x3(values: &[f32], cols: usize, rows: usize) -> Vec<f32> {
-    if cols < 3 || rows < 3 {
-        return values.to_vec();
+/// Values a cell's samples may span and still be counted instead of sorted.
+const COUNT_BINS: usize = 512;
+
+/// `clipped_stats` of samples that were counted and not sorted:
+/// `counts[i]` of them have the value `low + i`. The same numbers come out,
+/// bit for bit: every sum runs over the samples in rising order, as it does
+/// over the sorted list, and a value that occurs several times is added
+/// that many times.
+fn counted_stats(counts: &[u16], low: u16, n: usize) -> (f32, f32) {
+    let value = |offset: usize| f64::from(low) + offset as f64;
+    let pick = |fraction: f64| -> f64 {
+        let index = ((n as f64 - 1.0) * fraction) as usize;
+        let mut below = 0usize;
+        for (offset, count) in counts.iter().enumerate() {
+            below += usize::from(*count);
+            if below > index {
+                return value(offset);
+            }
+        }
+        0.0
+    };
+    let mut center = pick(0.5);
+    let mut spread = (0.5 * (pick(0.84) - pick(0.16))).max(0.5);
+    for _ in 0..3 {
+        let lo = center - 3.0 * spread;
+        let hi = center + 3.0 * spread;
+        // The values rise with the offset, so those kept, neither below
+        // `lo` nor above `hi`, are one stretch: found from both ends.
+        let mut start = 0;
+        while start < counts.len() && value(start) < lo {
+            start += 1;
+        }
+        let mut end = counts.len();
+        while end > start && !(value(end - 1) <= hi) {
+            end -= 1;
+        }
+        let kept = counts.get(start..end).unwrap_or(&[]);
+        let first = u32::from(low) + start as u32;
+        let (mut total, mut samples) = (0u64, 0u32);
+        for (count, sample) in kept.iter().zip(first..) {
+            total += u64::from(u32::from(*count) * sample);
+            samples += u32::from(*count);
+        }
+        if samples == 0 {
+            break;
+        }
+        let count = f64::from(samples);
+        // Whole numbers add up without rounding, in any order.
+        let mean = total as f64 / count;
+        let mut squares = 0.0;
+        for (count, sample) in kept.iter().zip(first..) {
+            if *count != 0 {
+                let d = f64::from(sample) - mean;
+                let square = d * d;
+                for _ in 0..*count {
+                    squares += square;
+                }
+            }
+        }
+        center = mean;
+        // 1/12 accounts for quantization so a constant cell keeps a non-zero sigma.
+        spread = sqrt(squares / count + 1.0 / 12.0);
     }
-    let mut out = Vec::with_capacity(values.len());
+    (center as f32, spread as f32)
+}
+
+/// Background level and noise of one cell from its samples. A cell of sky
+/// spans a few dozen values, and counting how often each occurs gives the
+/// statistics without putting the samples in order; a cell with a bright
+/// star in it is sorted.
+fn cell_stats(
+    samples: &mut [u16],
+    (low, high): (u16, u16),
+    counts: &mut [u16; COUNT_BINS],
+) -> (f32, f32) {
+    let span = usize::from(high.saturating_sub(low));
+    let Some(used) = counts.get_mut(..=span) else {
+        samples.sort_unstable();
+        return clipped_stats(samples);
+    };
+    if samples.len() > usize::from(u16::MAX) {
+        samples.sort_unstable();
+        return clipped_stats(samples);
+    }
+    for value in samples.iter() {
+        if let Some(count) = used.get_mut(usize::from(*value - low)) {
+            *count += 1;
+        }
+    }
+    let stats = counted_stats(used, low, samples.len());
+    used.fill(0);
+    stats
+}
+
+/// Median of each knot and its neighbors, from `values` into `out`.
+fn median3x3(
+    values: &[f32],
+    cols: usize,
+    rows: usize,
+    out: &mut Store<f32>,
+) -> Result<(), AsteropeError> {
+    out.clear();
+    if cols < 3 || rows < 3 {
+        return out.copy_from(values);
+    }
     for r in 0..rows {
         for c in 0..cols {
             let mut window = [0.0f32; 9];
@@ -259,77 +383,94 @@ fn median3x3(values: &[f32], cols: usize, rows: usize) -> Vec<f32> {
             }
             let used = window.get_mut(..count).unwrap_or(&mut []);
             used.sort_unstable_by(f32::total_cmp);
-            out.push(used.get(count / 2).copied().unwrap_or(0.0));
+            out.push(used.get(count / 2).copied().unwrap_or(0.0))?;
         }
     }
-    out
+    Ok(())
 }
 
-impl Mesh {
-    fn build(frame: &Frame, cell: usize) -> Mesh {
-        let cols = frame.width.div_ceil(cell).max(1);
-        let rows = frame.height.div_ceil(cell).max(1);
-        let stride = if cell >= 16 { 2 } else { 1 };
-        let mut level = Vec::with_capacity(cols * rows);
-        let mut sigma = Vec::with_capacity(cols * rows);
-        let mut samples: Vec<u16> = Vec::with_capacity(cell * cell);
-        for r in 0..rows {
-            for c in 0..cols {
-                samples.clear();
-                let x0 = c * cell;
-                let x1 = (x0 + cell).min(frame.width);
-                for y in ((r * cell)..((r + 1) * cell).min(frame.height)).step_by(stride) {
-                    if let Some(row) = frame.pixels.get(y * frame.width + x0..y * frame.width + x1)
-                    {
-                        samples.extend(row.iter().step_by(stride));
+/// Background level and noise of every cell, smoothed, into the scratch.
+fn build_mesh(
+    frame: &Frame,
+    cell: usize,
+    scratch: &mut DetectScratch,
+) -> Result<(usize, usize), AsteropeError> {
+    let cols = frame.width.div_ceil(cell).max(1);
+    let rows = frame.height.div_ceil(cell).max(1);
+    let stride = if cell >= 16 { 2 } else { 1 };
+    let DetectScratch {
+        mesh_level,
+        mesh_sigma,
+        mesh_work,
+        samples,
+        ..
+    } = scratch;
+    mesh_level.clear();
+    mesh_sigma.clear();
+    mesh_level.reserve(cols * rows);
+    mesh_sigma.reserve(cols * rows);
+    mesh_work.reserve(cols * rows);
+    let mut counts = [0u16; COUNT_BINS];
+    for r in 0..rows {
+        for c in 0..cols {
+            let x0 = c * cell;
+            let x1 = (x0 + cell).min(frame.width);
+            let (y0, y1) = (r * cell, ((r + 1) * cell).min(frame.height));
+            let wanted = (x1 - x0).div_ceil(stride) * (y1 - y0).div_ceil(stride);
+            samples.fill(wanted, 0)?;
+            let mut places = samples.as_mut_slice().iter_mut();
+            let (mut low, mut high) = (u16::MAX, 0u16);
+            for y in (y0..y1).step_by(stride) {
+                if let Some(row) = frame.pixels.get(y * frame.width + x0..y * frame.width + x1) {
+                    // The row comes first: a zip asks its first half first,
+                    // and a place asked for at the end of a row would be lost.
+                    for (value, place) in row.iter().step_by(stride).zip(places.by_ref()) {
+                        *place = *value;
+                        low = low.min(*value);
+                        high = high.max(*value);
                     }
                 }
-                samples.sort_unstable();
-                let (l, s) = clipped_stats(&samples);
-                level.push(l);
-                sigma.push(s);
             }
-        }
-        Mesh {
-            level: median3x3(&level, cols, rows),
-            sigma: median3x3(&sigma, cols, rows),
-            cols,
-            rows,
-            cell,
+            let (l, s) = cell_stats(samples.as_mut_slice(), (low, high), &mut counts);
+            mesh_level.push(l)?;
+            mesh_sigma.push(s)?;
         }
     }
+    mesh_work.copy_from(mesh_level.as_slice())?;
+    median3x3(mesh_work.as_slice(), cols, rows, mesh_level)?;
+    mesh_work.copy_from(mesh_sigma.as_slice())?;
+    median3x3(mesh_work.as_slice(), cols, rows, mesh_sigma)?;
+    Ok((cols, rows))
+}
 
+/// The two mesh knots a pixel coordinate lies between, of `count` along its
+/// axis, and how far it is from the first to the second.
+fn knot(cell: usize, pixel: f64, count: usize) -> (usize, usize, f32) {
+    let offset = 0.5 * (cell as f64 - 1.0);
+    let position = ((pixel - offset) / cell as f64).clamp(0.0, (count - 1) as f64);
+    let lower = floor(position) as usize;
+    let upper = (lower + 1).min(count - 1);
+    (lower, upper, (position - lower as f64) as f32)
+}
+
+impl Mesh<'_> {
     fn knot_position(&self, pixel: f64, count: usize) -> (usize, usize, f32) {
-        let offset = 0.5 * (self.cell as f64 - 1.0);
-        let position = ((pixel - offset) / self.cell as f64).clamp(0.0, (count - 1) as f64);
-        let lower = floor(position) as usize;
-        let upper = (lower + 1).min(count - 1);
-        (lower, upper, (position - lower as f64) as f32)
+        knot(self.cell, pixel, count)
     }
 
-    fn fill_row(&self, y: usize, level: &mut [f32], sigma: &mut [f32], scratch: &mut MeshRow) {
-        let (r0, r1, t) = self.knot_position(y as f64, self.rows);
-        let lerp_rows = |values: &[f32], out: &mut Vec<f32>| {
-            out.clear();
-            let a = values
-                .get(r0 * self.cols..(r0 + 1) * self.cols)
-                .unwrap_or(&[]);
-            let b = values
-                .get(r1 * self.cols..(r1 + 1) * self.cols)
-                .unwrap_or(&[]);
-            out.extend(a.iter().zip(b.iter()).map(|(p, q)| p + (q - p) * t));
+    /// Background level at the whole pixel `x` of a row whose knots are
+    /// `row`: what `eval` gives there, with the column's knots looked up
+    /// instead of worked out.
+    fn level_at(&self, x: usize, row: (usize, usize, f32)) -> f64 {
+        let (r0, r1, ty) = row;
+        let (c0, c1, tx) = match (self.lower.get(x), self.upper.get(x), self.t.get(x)) {
+            (Some(c0), Some(c1), Some(tx)) => (*c0 as usize, *c1 as usize, *tx),
+            _ => self.knot_position(x as f64, self.cols),
         };
-        lerp_rows(&self.level, &mut scratch.level);
-        lerp_rows(&self.sigma, &mut scratch.sigma);
-        let expand = |knots: &[f32], out: &mut [f32]| {
-            for (target, (c0, c1, tx)) in out.iter_mut().zip(scratch.columns.iter()) {
-                let a = knots.get(*c0 as usize).copied().unwrap_or(0.0);
-                let b = knots.get(*c1 as usize).copied().unwrap_or(a);
-                *target = a + (b - a) * tx;
-            }
-        };
-        expand(&scratch.level, level);
-        expand(&scratch.sigma, sigma);
+        let get = |r: usize, c: usize| self.level.get(r * self.cols + c).copied().unwrap_or(0.0);
+        let top = get(r0, c0) + (get(r0, c1) - get(r0, c0)) * tx;
+        let bottom = get(r1, c0) + (get(r1, c1) - get(r1, c0)) * tx;
+        f64::from(top + (bottom - top) * ty)
     }
 
     fn eval(&self, x: f64, y: f64) -> (f64, f64) {
@@ -341,7 +482,7 @@ impl Mesh {
             let bottom = get(r1, c0) + (get(r1, c1) - get(r1, c0)) * tx;
             f64::from(top + (bottom - top) * ty)
         };
-        (sample(&self.level), sample(&self.sigma))
+        (sample(self.level), sample(self.sigma))
     }
 
     fn mean(values: &[f32]) -> f64 {
@@ -351,12 +492,6 @@ impl Mesh {
             values.iter().map(|v| f64::from(*v)).sum::<f64>() / values.len() as f64
         }
     }
-}
-
-struct MeshRow {
-    columns: Vec<(u32, u32, f32)>,
-    level: Vec<f32>,
-    sigma: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -476,11 +611,25 @@ impl BlobStats {
     }
 }
 
-struct Run {
+/// A stretch of bright pixels in one row, and while the frame is being
+/// segmented the sums of the blob it belongs to.
+#[derive(Clone, Copy, Debug)]
+pub struct Run {
     x0: u32,
     x1: u32,
     parent: u32,
     stats: BlobStats,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Run {
+            x0: 0,
+            x1: 0,
+            parent: 0,
+            stats: BlobStats::empty(),
+        }
+    }
 }
 
 fn find_root(runs: &mut [Run], mut index: u32) -> u32 {
@@ -511,79 +660,164 @@ fn union(runs: &mut [Run], a: u32, b: u32) {
     }
 }
 
-/// Appends a run. The list grows by doubling, but never past what
-/// `max_runs` and one more row can hold, so that the limit bounds the
-/// memory and not only the count.
-fn push_run(runs: &mut Vec<Run>, run: Run, most: usize) {
-    if runs.len() == runs.capacity() {
-        let room = most.saturating_sub(runs.len()).max(1);
-        runs.reserve_exact(runs.len().max(256).min(room));
-    }
-    runs.push(run);
+/// Memory of the segmentation beside the runs.
+struct SegmentRows<'r, 's> {
+    /// The mesh between the two rows of knots around the row at hand.
+    level: &'r mut Store<'s, f32>,
+    sigma: &'r mut Store<'s, f32>,
+    /// Columns at which the pair of knots changes, and the frame width.
+    spans: &'r [u32],
 }
 
-fn segment(frame: &Frame, mesh: &Mesh, config: &DetectConfig) -> Result<Vec<Run>, AsteropeError> {
-    let width = frame.width;
-    let mut scratch = MeshRow {
-        columns: (0..width)
-            .map(|x| {
-                let (c0, c1, t) = mesh.knot_position(x as f64, mesh.cols);
-                (c0 as u32, c1 as u32, t)
-            })
-            .collect(),
-        level: Vec::with_capacity(mesh.cols),
-        sigma: Vec::with_capacity(mesh.cols),
+/// The brightest pixel value that is certain to lie below the threshold
+/// everywhere on a stretch between two mesh knots, where the background is
+/// `level.0 + level.1 * t` and its noise `sigma.0 + sigma.1 * t` for `t`
+/// from `t.0` to `t.1`. `None` when no value is.
+///
+/// A straight line is lowest at one of its ends, rounding included, so the
+/// lowest threshold of the stretch is known from the two ends; one count is
+/// taken off for the rounding of the comparison itself.
+fn darkest(level: (f32, f32), sigma: (f32, f32), t: (f32, f32), threshold: f32) -> Option<u16> {
+    let lowest = (level.0 + level.1 * t.0).min(level.0 + level.1 * t.1)
+        + threshold * (sigma.0 + sigma.1 * t.0).min(sigma.0 + sigma.1 * t.1)
+        - 1.0;
+    // As a pixel value: none is dark below zero, all are from 65535.
+    (lowest >= 0.0).then(|| u16::try_from(lowest as u32).unwrap_or(u16::MAX))
+}
+
+fn close_run(
+    runs: &mut Store<Run>,
+    x0: usize,
+    x1: usize,
+    stats: BlobStats,
+    most: usize,
+) -> Result<(), AsteropeError> {
+    let run = Run {
+        x0: x0 as u32,
+        x1: x1 as u32,
+        parent: runs.len() as u32,
+        stats,
     };
-    let mut level_row = vec![0.0f32; width];
-    let mut sigma_row = vec![0.0f32; width];
-    let mut runs: Vec<Run> = Vec::new();
+    runs.push_within(run, most)
+        .map_err(|_| AsteropeError::InvalidFrame)
+}
+
+fn segment(
+    frame: &Frame,
+    mesh: &Mesh,
+    config: &DetectConfig,
+    rows: &mut SegmentRows,
+    runs: &mut Store<Run>,
+) -> Result<(), AsteropeError> {
+    let width = frame.width;
+    runs.clear();
     let mut previous = 0..0;
     let threshold = config.segment_sigma as f32;
     // A row can add half its width in runs before the limit is looked at.
     let most = config.max_runs.saturating_add(width / 2 + 1);
 
     for (y, row) in frame.pixels.chunks_exact(width).enumerate() {
-        mesh.fill_row(y, &mut level_row, &mut sigma_row, &mut scratch);
+        let (r0, r1, ty) = mesh.knot_position(y as f64, mesh.rows);
+        let between = |values: &[f32], out: &mut Store<f32>| -> Result<(), AsteropeError> {
+            out.clear();
+            let a = values
+                .get(r0 * mesh.cols..(r0 + 1) * mesh.cols)
+                .unwrap_or(&[]);
+            let b = values
+                .get(r1 * mesh.cols..(r1 + 1) * mesh.cols)
+                .unwrap_or(&[]);
+            for (p, q) in a.iter().zip(b.iter()) {
+                out.push(p + (q - p) * ty)?;
+            }
+            Ok(())
+        };
+        between(mesh.level, rows.level)?;
+        between(mesh.sigma, rows.sigma)?;
+        let (level_knots, sigma_knots) = (rows.level.as_slice(), rows.sigma.as_slice());
+
         let row_start = runs.len();
         let mut open: Option<(usize, BlobStats)> = None;
-        let samples = row.iter().zip(level_row.iter().zip(sigma_row.iter()));
-        for (x, (value, (level, sigma))) in samples.enumerate() {
-            let excess = f32::from(*value) - level;
-            if excess > threshold * sigma {
-                let (_, stats) = open.get_or_insert_with(|| (x, BlobStats::empty()));
-                stats.add_pixel(
-                    x,
-                    y,
-                    f64::from(excess),
-                    f64::from(excess / sigma),
-                    *value >= config.saturation,
-                );
-            } else if let Some((x0, stats)) = open.take() {
-                let parent = runs.len() as u32;
-                let run = Run {
-                    x0: x0 as u32,
-                    x1: x as u32,
-                    parent,
-                    stats,
+        for bounds in rows.spans.windows(2) {
+            let (start, end) = match bounds {
+                [start, end] => (*start as usize, *end as usize),
+                _ => continue,
+            };
+            let (Some(pixels), Some(ts)) = (row.get(start..end), mesh.t.get(start..end)) else {
+                continue;
+            };
+            let (Some(c0), Some(c1), Some(t_first), Some(t_last)) = (
+                mesh.lower.get(start),
+                mesh.upper.get(start),
+                ts.first(),
+                ts.last(),
+            ) else {
+                continue;
+            };
+            // Between two knots the level and the noise run straight:
+            // `a + (b - a) * t`, with `t` rising along the row.
+            let level_a = level_knots.get(*c0 as usize).copied().unwrap_or(0.0);
+            let level_b = level_knots.get(*c1 as usize).copied().unwrap_or(level_a);
+            let level_step = level_b - level_a;
+            let sigma_a = sigma_knots.get(*c0 as usize).copied().unwrap_or(0.0);
+            let sigma_b = sigma_knots.get(*c1 as usize).copied().unwrap_or(sigma_a);
+            let sigma_step = sigma_b - sigma_a;
+            // A straight line is lowest at one of its ends, so a pixel no
+            // brighter than the lowest threshold of the stretch, less one
+            // count for rounding, is below its own threshold as well and
+            // needs no arithmetic. Nearly every pixel of sky is one.
+            let dark = darkest(
+                (level_a, level_step),
+                (sigma_a, sigma_step),
+                (*t_first, *t_last),
+                threshold,
+            );
+            let is_dark = |value: u16| dark.is_some_and(|dark| value <= dark);
+
+            let mut offset = 0;
+            loop {
+                if open.is_none() {
+                    // Nothing to close: step over the dark pixels at once.
+                    let rest = pixels.get(offset..).unwrap_or(&[]);
+                    let skipped = match dark {
+                        Some(dark) => rest.iter().position(|value| *value > dark),
+                        None => Some(0),
+                    };
+                    match skipped {
+                        Some(skipped) => offset += skipped,
+                        None => break,
+                    }
+                }
+                let (Some(value), Some(tx)) = (pixels.get(offset), ts.get(offset)) else {
+                    break;
                 };
-                push_run(&mut runs, run, most);
+                let level = level_a + level_step * tx;
+                let sigma = sigma_a + sigma_step * tx;
+                let excess = f32::from(*value) - level;
+                if !is_dark(*value) && excess > threshold * sigma {
+                    let x = start + offset;
+                    let (_, stats) = open.get_or_insert_with(|| (x, BlobStats::empty()));
+                    stats.add_pixel(
+                        x,
+                        y,
+                        f64::from(excess),
+                        f64::from(excess / sigma),
+                        *value >= config.saturation,
+                    );
+                } else if let Some((x0, stats)) = open.take() {
+                    close_run(runs, x0, start + offset, stats, most)?;
+                }
+                offset += 1;
             }
         }
         if let Some((x0, stats)) = open.take() {
-            let parent = runs.len() as u32;
-            let run = Run {
-                x0: x0 as u32,
-                x1: width as u32,
-                parent,
-                stats,
-            };
-            push_run(&mut runs, run, most);
+            close_run(runs, x0, width, stats, most)?;
         }
         if runs.len() > config.max_runs {
             return Err(AsteropeError::InvalidFrame);
         }
 
         // 8-connectivity: runs touch when their column ranges overlap or abut diagonally.
+        let runs = runs.as_mut_slice();
         let mut cursor = previous.start;
         for current in row_start..runs.len() {
             let Some((x0, x1)) = runs.get(current).map(|r| (r.x0, r.x1)) else {
@@ -597,13 +831,13 @@ fn segment(frame: &Frame, mesh: &Mesh, config: &DetectConfig) -> Result<Vec<Run>
             }
             let mut probe = cursor;
             while probe < previous.end && runs.get(probe).is_some_and(|p| p.x0 <= x1) {
-                union(&mut runs, current as u32, probe as u32);
+                union(runs, current as u32, probe as u32);
                 probe += 1;
             }
         }
         previous = row_start..runs.len();
     }
-    Ok(runs)
+    Ok(())
 }
 
 fn window_sums(
@@ -620,6 +854,7 @@ fn window_sums(
     let y_hi = (ceil(cy + radius).max(0.0) as usize).min(frame.height.saturating_sub(1));
     let (mut sum, mut sum_x, mut sum_y) = (0.0, 0.0, 0.0);
     for y in y_lo..=y_hi {
+        let row = mesh.knot_position(y as f64, mesh.rows);
         for x in x_lo..=x_hi {
             let dx = x as f64 - cx;
             let dy = y as f64 - cy;
@@ -630,7 +865,7 @@ fn window_sums(
             let Some(value) = frame.at(x, y) else {
                 continue;
             };
-            let (level, _) = mesh.eval(x as f64, y as f64);
+            let level = mesh.level_at(x, row);
             let w = weight(r2) * (f64::from(value) - level);
             sum += w;
             sum_x += w * dx;
@@ -668,6 +903,7 @@ fn trail_centroid(
         let y_hi = (ceil(cy + reach).max(0.0) as usize).min(frame.height.saturating_sub(1));
         let (mut sum, mut sum_x, mut sum_y, mut count) = (0.0, 0.0, 0.0, 0.0);
         for y in y_lo..=y_hi {
+            let row = mesh.knot_position(y as f64, mesh.rows);
             for x in x_lo..=x_hi {
                 let (dx, dy) = (x as f64 - cx, y as f64 - cy);
                 let along = (dx * axis.0 + dy * axis.1) / half_length;
@@ -678,8 +914,7 @@ fn trail_centroid(
                 let Some(value) = frame.at(x, y) else {
                     continue;
                 };
-                let (level, _) = mesh.eval(x as f64, y as f64);
-                let signal = f64::from(value) - level;
+                let signal = f64::from(value) - mesh.level_at(x, row);
                 sum += signal;
                 sum_x += signal * dx;
                 sum_y += signal * dy;
@@ -712,7 +947,7 @@ fn core_brightness(frame: &Frame, mesh: &Mesh, x: f64, y: f64) -> f64 {
                 continue;
             }
             if let Some(value) = frame.at(px as usize, py as usize) {
-                let (level, _) = mesh.eval(px, py);
+                let level = mesh.level_at(px as usize, mesh.knot_position(py, mesh.rows));
                 best = best.max(f64::from(value) - level);
             }
         }
@@ -780,7 +1015,53 @@ fn refine_centroid(
     }
 }
 
-pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, AsteropeError> {
+/// Keeps `detection` if it is among the `most` best seen so far. The list
+/// stays ordered by `Detection::rank`, best first, and of two with the same
+/// rank the one found first comes first.
+fn keep_best(
+    detections: &mut Store<Detection>,
+    detection: Detection,
+    most: usize,
+) -> Result<(), AsteropeError> {
+    let rank = detection.rank();
+    let position = detections
+        .as_slice()
+        .partition_point(|d| d.rank().total_cmp(&rank) != core::cmp::Ordering::Less);
+    if detections.len() >= most || detections.is_full() {
+        let held = detections.len();
+        match detections.as_mut_slice().last_mut() {
+            Some(last) if position < held => *last = detection,
+            _ => return Ok(()),
+        }
+    } else {
+        detections.push(detection)?;
+    }
+    if let Some(tail) = detections.as_mut_slice().get_mut(position..) {
+        tail.rotate_right(1);
+    }
+    Ok(())
+}
+
+/// The background mesh alone, for measuring what it costs.
+#[doc(hidden)]
+pub fn background_in(
+    frame: &Frame,
+    config: &DetectConfig,
+    scratch: &mut Scratch,
+) -> Result<(), AsteropeError> {
+    if config.cell_size < 4 {
+        return Err(AsteropeError::InvalidParameter);
+    }
+    build_mesh(frame, config.cell_size as usize, &mut scratch.detect).map(|_| ())
+}
+
+/// Finds the stars of a frame in the memory of `scratch`, where
+/// `Scratch::detections` and `Scratch::rejected` then show them.
+pub fn detect_in(
+    frame: &Frame,
+    config: &DetectConfig,
+    scratch: &mut Scratch,
+) -> Result<DetectStats, AsteropeError> {
     if config.cell_size < 4
         || !(config.segment_sigma > 0.0)
         || !(config.peak_sigma >= config.segment_sigma)
@@ -789,11 +1070,68 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
     {
         return Err(AsteropeError::InvalidParameter);
     }
-    let mesh = Mesh::build(frame, config.cell_size as usize);
-    let mut runs = segment(frame, &mesh, config)?;
+    let scratch = &mut scratch.detect;
+    scratch.detections.clear();
+    scratch.rejected.clear();
+    let cell = config.cell_size as usize;
+    let (cols, rows) = build_mesh(frame, cell, scratch)?;
+    let DetectScratch {
+        mesh_level,
+        mesh_sigma,
+        knots_level,
+        knots_sigma,
+        column_t,
+        column_lower,
+        column_upper,
+        spans,
+        runs,
+        detections,
+        rejected,
+        ..
+    } = scratch;
+    column_t.clear();
+    column_lower.clear();
+    column_upper.clear();
+    spans.clear();
+    column_t.reserve(frame.width);
+    column_lower.reserve(frame.width);
+    column_upper.reserve(frame.width);
+    spans.reserve(cols + 2);
+    knots_level.reserve(cols);
+    knots_sigma.reserve(cols);
+    detections.reserve(config.max_detections.min(4096));
+    let mut last = None;
+    for x in 0..frame.width {
+        let (c0, c1, t) = knot(cell, x as f64, cols);
+        if last != Some((c0, c1)) {
+            spans.push(x as u32)?;
+            last = Some((c0, c1));
+        }
+        column_lower.push(c0 as u32)?;
+        column_upper.push(c1 as u32)?;
+        column_t.push(t)?;
+    }
+    spans.push(frame.width as u32)?;
+    let mesh = Mesh {
+        cols,
+        rows,
+        cell,
+        level: mesh_level.as_slice(),
+        sigma: mesh_sigma.as_slice(),
+        lower: column_lower.as_slice(),
+        upper: column_upper.as_slice(),
+        t: column_t.as_slice(),
+    };
+    let mut segment_rows = SegmentRows {
+        level: knots_level,
+        sigma: knots_sigma,
+        spans: spans.as_slice(),
+    };
+    segment(frame, &mesh, config, &mut segment_rows, runs)?;
+    let runs = runs.as_mut_slice();
 
     for index in 0..runs.len() {
-        let root = find_root(&mut runs, index as u32) as usize;
+        let root = find_root(runs, index as u32) as usize;
         if root == index {
             continue;
         }
@@ -805,13 +1143,10 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
         }
     }
 
-    let mut output = DetectOutput {
-        stats: DetectStats {
-            background: Mesh::mean(&mesh.level),
-            noise: Mesh::mean(&mesh.sigma),
-            ..DetectStats::default()
-        },
-        ..DetectOutput::default()
+    let mut totals = DetectStats {
+        background: Mesh::mean(mesh.level),
+        noise: Mesh::mean(mesh.sigma),
+        ..DetectStats::default()
     };
     let last_x = (frame.width - 1) as u32;
     let last_y = (frame.height - 1) as u32;
@@ -821,10 +1156,12 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
             continue;
         }
         let stats = &run.stats;
-        output.stats.blobs += 1;
+        totals.blobs += 1;
         let (bx, by) = stats.centroid();
-        let reject = |output: &mut DetectOutput, reason: RejectReason| {
-            output.rejected.push(Rejected {
+        // Lent memory holds as many of the rejected as it has room for; the
+        // counts are kept for all of them.
+        let mut reject = |reason: RejectReason| {
+            let _ = rejected.push(Rejected {
                 x: bx,
                 y: by,
                 area: stats.area,
@@ -833,17 +1170,17 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
         };
 
         if stats.peak_snr < config.peak_sigma {
-            output.stats.noise_blobs += 1;
+            totals.noise_blobs += 1;
             continue;
         }
         if stats.area > config.max_area {
-            output.stats.too_large += 1;
-            reject(&mut output, RejectReason::TooLarge);
+            totals.too_large += 1;
+            reject(RejectReason::TooLarge);
             continue;
         }
         if stats.area < config.min_area || stats.peak > config.max_sharpness * stats.sum {
-            output.stats.hot_pixels += 1;
-            reject(&mut output, RejectReason::HotPixel);
+            totals.hot_pixels += 1;
+            reject(RejectReason::HotPixel);
             continue;
         }
         let (major, minor) = stats.moments();
@@ -856,13 +1193,13 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
             && !collinear
             && minor + 1.0 / 12.0 >= TRAIL_MIN_WIDTH_SQUARED;
         if (stretched && !trail) || collinear {
-            output.stats.cosmic_rays += 1;
-            reject(&mut output, RejectReason::CosmicRay);
+            totals.cosmic_rays += 1;
+            reject(RejectReason::CosmicRay);
             continue;
         }
         if stats.min_x == 0 || stats.min_y == 0 || stats.max_x >= last_x || stats.max_y >= last_y {
-            output.stats.edge += 1;
-            reject(&mut output, RejectReason::Edge);
+            totals.edge += 1;
+            reject(RejectReason::Edge);
             continue;
         }
 
@@ -899,7 +1236,7 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
             axis_ratio: sqrt((major + 1.0 / 12.0) / (minor + 1.0 / 12.0)),
             core: core_brightness(frame, &mesh, x, y) / stats.peak.max(1e-9),
         };
-        output.detections.push(Detection {
+        let detection = Detection {
             shape,
             x,
             y,
@@ -913,13 +1250,100 @@ pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, Aste
             area: stats.area,
             saturated: stats.saturated,
             sigma,
-        });
+        };
+        keep_best(detections, detection, config.max_detections)?;
     }
 
-    output
-        .detections
-        .sort_by(|a, b| b.rank().total_cmp(&a.rank()));
-    output.detections.truncate(config.max_detections);
-    output.stats.stars = output.detections.len() as u32;
-    Ok(output)
+    totals.stars = detections.len() as u32;
+    Ok(totals)
+}
+
+#[cfg(feature = "alloc")]
+pub fn detect(frame: &Frame, config: &DetectConfig) -> Result<DetectOutput, AsteropeError> {
+    let mut scratch = Scratch::growing();
+    let stats = detect_in(frame, config, &mut scratch)?;
+    Ok(DetectOutput {
+        detections: scratch.detections().to_vec(),
+        rejected: scratch.rejected().to_vec(),
+        stats,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+
+    /// The statistics of a cell from counts are those from the sorted
+    /// samples, to the bit, whatever the samples.
+    #[test]
+    fn counted_statistics_equal_sorted_ones() {
+        let mut rng = Rng::new(11);
+        let mut counts = [0u16; COUNT_BINS];
+        for case in 0..20_000 {
+            let n = 1 + rng.below(300) as usize;
+            let base = rng.below(65_000) as u16;
+            let span = match case % 5 {
+                0 => 1,
+                1 => 2,
+                2 => 40,
+                3 => COUNT_BINS as u32,
+                _ => 1 + rng.below(1200),
+            };
+            let mut samples: Vec<u16> = (0..n)
+                .map(|_| base.saturating_add(rng.below(span) as u16))
+                .collect();
+            // A star in one cell in ten: a few samples far above the rest.
+            if case % 10 == 0 {
+                for sample in samples.iter_mut().take(3) {
+                    *sample = sample.saturating_add(rng.below(400) as u16);
+                }
+            }
+            let low = *samples.iter().min().unwrap();
+            let high = *samples.iter().max().unwrap();
+            let found = cell_stats(&mut samples.clone(), (low, high), &mut counts);
+            samples.sort_unstable();
+            let wanted = clipped_stats(&samples);
+            assert_eq!(
+                (found.0.to_bits(), found.1.to_bits()),
+                (wanted.0.to_bits(), wanted.1.to_bits()),
+                "case {case}: {n} samples from {low} to {high}"
+            );
+            assert!(counts.iter().all(|count| *count == 0));
+        }
+    }
+
+    /// No pixel at or below the dark limit of a stretch passes the
+    /// threshold test anywhere on it.
+    #[test]
+    fn a_dark_pixel_is_below_its_threshold_everywhere() {
+        let mut rng = Rng::new(12);
+        let mut limits = 0;
+        for _ in 0..200_000 {
+            let level = (
+                rng.range(0.0, 60_000.0) as f32,
+                rng.range(-300.0, 300.0) as f32,
+            );
+            let sigma = (rng.range(0.3, 80.0) as f32, rng.range(-20.0, 20.0) as f32);
+            let first = rng.uniform() as f32;
+            let last = first + (1.0 - first) * rng.uniform() as f32;
+            let threshold = rng.range(0.5, 8.0) as f32;
+            let Some(dark) = darkest(level, sigma, (first, last), threshold) else {
+                continue;
+            };
+            limits += 1;
+            for step in 0..=8 {
+                let t = first + (last - first) * step as f32 / 8.0;
+                let t = t.clamp(first, last);
+                for value in [dark, dark.saturating_sub(1), dark / 2, 0] {
+                    let excess = f32::from(value) - (level.0 + level.1 * t);
+                    assert!(
+                        !(excess > threshold * (sigma.0 + sigma.1 * t)),
+                        "{value} passes at {t} of {level:?} {sigma:?}"
+                    );
+                }
+            }
+        }
+        assert!(limits > 150_000);
+    }
 }

@@ -59,6 +59,19 @@ attitude to 1.9″ across and 7.9″ about the boresight, from 2.0″ and 15.0�
 for the fixes alone in that test, and lets it grow to 63″ after 10 s
 without stars, 190″ after a minute and 820″ after five.
 
+## What 0.2.0 changed
+
+Nothing in the lines above. The detections and attitudes of 0.2.0 are those
+of 0.1.0 bit for bit, in lent memory as on the heap, so every term stands
+as measured.
+
+One term is new and applies only when bad pixels are replaced before
+detection: a replaced pixel under a star image moves its centroid. With
+2 997 bad pixels in a megapixel frame, 0.3 % of them, the attitude moved
+by at most 1.9 arcseconds over 40 frames (`docs/validation.md`, section
+27). It is a worst value from one made-up pattern and not a term of the
+budget; a detector with few bad pixels will rarely have one under a star.
+
 ## What is not in any line
 
 Mounting misalignment and its change with temperature, the detector's own

@@ -80,6 +80,40 @@ subtracting stars.
 foreground. Runs of foreground pixels are merged across rows with a
 union-find structure (8-connectivity). No label image is allocated.
 
+**The same numbers, reached with less work.** Three shortcuts are taken,
+and each is exact: the detections come out bit for bit as without it.
+
+- *Cell statistics from counts.* The clipped mean and deviation of a cell
+  were defined on its samples in rising order. When the samples span fewer
+  than 512 values, which a cell of sky does, they are counted by value
+  instead of sorted. Order statistics follow from the running count. The
+  mean is a sum of whole numbers, which is exact in any order. The sum of
+  squared deviations is taken value by value in rising order, a value that
+  occurs `n` times being added `n` times, which is the sequence of additions
+  the sorted list gives. A cell that spans more is sorted as before.
+- *Dark pixels passed over.* Between two mesh knots the background and its
+  noise are `a + (b - a) t` with `t` rising along the row, and such a line,
+  rounding included, is nowhere lower than at one of its ends. A pixel that
+  is no brighter than the lowest threshold of the stretch, less one count
+  for rounding, is therefore below its own threshold too, and is skipped
+  with one comparison of whole numbers. Every other pixel gets the test it
+  always got.
+- *Background under a window.* A centroid window reads the background at
+  whole pixels, where the knots and the weight of a column are those worked
+  out once for the segmentation; they are looked up and not worked out
+  again.
+
+That these are exact is not left to the argument: the recorded digest of a
+reference frame's detections and solution (`data/parity.txt`) did not
+change, natively, in WebAssembly and on the emulated Cortex-M7, and a slip
+in the first of them, while it was being written, changed it at once.
+
+**A dark frame and bad pixels** (`preprocess.rs`). Before detection a frame
+can have its detector's dark frame subtracted, never below zero, and each
+pixel of a list replaced by the median of its neighbors that are not on the
+list (the upper one of an even count; zero when it has none). This is done
+where the frame lies or into a second buffer, with no memory beside that.
+
 **Blob filters**, in this order:
 
 | Test | Rejected as |
@@ -128,6 +162,71 @@ The index lives in its serialized form (`docs/index-format.md`) and records
 are decoded as they are read. Building it takes about 50 ms natively for the
 default camera; flight software skips that by reading an index written on
 the ground with `asterope build-index`, in place and without copying it.
+
+## Working memory (`scratch.rs`)
+
+Every list a frame needs is a `Store`: a slice the caller lent, which is
+refused more than it holds, or a vector that grows. The code that fills
+them is one and the same, so a frame solved in lent memory gives the bits a
+frame solved on the heap gives, and the functions that return vectors are
+that code run on stores that grow.
+
+What bounds each list:
+
+| List | Bound |
+|---|---|
+| Mesh, its row of knots, the column table | the frame size and the cell size |
+| Samples of a cell | the cell size |
+| Runs of bright pixels | `max_runs`, plus half a row |
+| Detections | `max_detections`: only the best so many are kept, in order, while the blobs are gone through, which is what sorting all and cutting gave |
+| Rejected blobs | a number chosen by the caller; the rest are counted and not listed |
+| Partner lists of a triangle leg | twice the most pairs within one tolerance of any angle in the index, measured from the index |
+| Stars around a candidate attitude | the stars of the catalog, or fewer if the caller knows |
+| Matches, observations, weights | `max_detections` |
+
+A lent store that is full returns `OutOfScratch`, and the frame is refused
+with that error; nothing is cut short silently except the list of rejected
+blobs, which is only for diagnosis. Sorting is done in place: the detections
+by insertion as they are found, the squared residuals of the robust fit by
+an unstable sort, which for bare numbers gives the order a stable one
+gives.
+
+## Catalog read in place (`catalog.rs`)
+
+`CatalogView` reads a star from the bytes of a `.astc` file when it is
+asked for: the three single-precision components are widened and
+normalized, proper motion to the epoch in use is applied on the tangent
+plane, and the direction is shifted by the aberration of the observer's
+velocity. These are the operations `Catalog::parse`, `at_epoch` and
+`aberrate` apply to the decoded table, in that order, so the star is the
+same to the bit. One difference is deliberate: a decoded catalog takes each
+change of velocity on top of the last, and a view always applies the whole
+velocity to the stored direction, so after the second change the two differ
+by the rounding of one addition.
+
+The verification of a candidate attitude needs the stars within the frame
+diagonal of its boresight. A view finds them with three single-precision
+products and a comparison for each record, against a cosine widened by
+what proper motion over the epoch difference, the aberration and the
+rounding can amount to, and works out in full only the stars that pass.
+The exact test is then made on the star as worked out, so the set of stars
+is the one a decoded catalog gives. Magnitudes are compared as the stored
+whole numbers.
+
+## Looking the tables over again
+
+`StarTracker::scrub` recomputes the CRC-32 of the header and of the records
+of the index and of a catalog read in place, and compares each with the
+check stored in the file. A decoded catalog has no file to compare with;
+the tracker takes a CRC-32 over the bits of its stars when it is made and
+whenever it shifts them for a new velocity, and compares with that.
+`scrub_step` reads a given number of bytes a call, so that the pass can be
+spread over the gaps between frames.
+
+A file written before headers carried a check has zero in that field, and
+is still accepted by `Catalog::parse` and `PairIndex::from_bytes`.
+`StarTracker::in_place`, `CatalogView::parse_strict` and
+`PairIndex::from_bytes_strict` refuse it.
 
 ## Lost-in-space identification (`lis.rs`)
 

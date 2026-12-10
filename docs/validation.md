@@ -210,26 +210,32 @@ shipped profile. The frame buffer belongs to the caller and is not counted.
 
 | Frame | Frame buffer | Index, read in place | Detection, peak heap | Identification, peak heap | Tracking step, peak heap | Sum of all allocations in a search frame |
 |---|---|---|---|---|---|---|
-| 512 x 512 | 524 kB | 0 (558 kB of read-only storage) | 332 kB | 44 kB | 9 kB | 559 kB |
-| 1024 x 1024 | 2 097 kB | 0 | 668 kB | 40 kB | 9 kB | 999 kB |
-| 2048 x 2048 | 8 389 kB | 0 | 2 630 kB | 36 kB | 9 kB | 3 602 kB |
+| 512 x 512 | 524 kB | 0 (558 kB of read-only storage) | 334 kB | 57 kB | 25 kB | 502 kB |
+| 1024 x 1024 | 2 097 kB | 0 | 669 kB | 54 kB | 23 kB | 936 kB |
+| 2048 x 2048 | 8 389 kB | 0 | 2 636 kB | 50 kB | 23 kB | 3 533 kB |
 
 The decoded catalog stays on the heap: 72 bytes per star, 426 kB for the
-shipped 5 923-star catalog. Detection makes about 25 allocations per frame.
+shipped 5 923-star catalog. Detection makes about 20 allocations per frame.
 The last column is what an arena that frees nothing until the frame is done
-has to hold.
+has to hold. Identification and a tracking step take about 15 kB more than
+they did in 0.1.0: the stars around a candidate attitude are now copied
+out of the catalog once, with their identifiers and magnitudes, so that a
+catalog read in place need not be asked for them again.
+
+None of this heap is needed. A tracker that is lent its memory asks the
+allocator for nothing (section 25).
 
 `examples/embedded` links the tracker without an operating system, with the
 shipped index and catalog in read-only data:
 
 | Target | Code | Read-only data | Flash |
 |---|---|---|---|
-| `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `opt-level = "s"` | 64 kB | 702 kB | 768 kB |
-| `riscv32imac-unknown-none-elf` (software floating point) | 102 kB | 709 kB | 811 kB |
+| `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `opt-level = "s"` | 67 kB | 703 kB | 772 kB |
+| `riscv32imac-unknown-none-elf` (software floating point) | 107 kB | 710 kB | 818 kB |
 
 These are link results. The same code runs on an emulated Cortex-M7
 (section 20), which gives an instruction count. No timing exists for a
-microcontroller: the 8.0 ms detection and 0.1 ms identification quoted below
+microcontroller: the detection and identification times quoted below
 are from a desktop processor. Asterope computes in `f64`; a
 Cortex-M4F has a single-precision unit and would run the same code with
 software doubles.
@@ -627,20 +633,64 @@ same frame:
 
 | Frame | Event | Same bits as the build machine | Instructions | Heap in use, peak | Stack in use, peak |
 |---|---|---|---|---|---|
-| 0 | acquired | yes | 112.9 million | 993 kB | 9.8 kB |
-| 1 | tracked | yes | 112.8 million | 965 kB | 9.8 kB |
+| 0 | acquired | yes | 43.2 million | 925 kB | 10.0 kB |
+| 1 | tracked | yes | 43.1 million | 898 kB | 10.0 kB |
 
 So the result on a 32-bit Arm core with hardware doubles is the same, bit
 for bit, as on the desktop, as it is in WebAssembly. A tracked frame costs
-as much as an acquired one, which fits the desktop timing, where detection
-takes 8.0 ms a frame and identification 0.1 ms. The heap figure is for the example's frame arena,
-which frees nothing until the frame is done and so holds the sum of a
-frame's allocations; a heap that frees needs 668 kB (suite 7).
+as much as an acquired one, because nearly all of a frame is detection. The
+heap figure is for the example's frame arena, which frees nothing until the
+frame is done and so holds the sum of a frame's allocations; a heap that
+frees needs 669 kB (suite 7).
+
+The same image built without an allocator (`node run.mjs --lent`) makes
+the tracker through the C interface in a buffer set aside at link time and
+reads the catalog and the index where they lie:
+
+| Frame | Event | Same bits as the build machine | Instructions | Heap | Stack in use, peak |
+|---|---|---|---|---|---|
+| 0 | acquired | yes | 40.0 million | none | 8.4 kB |
+| 1 | tracked | yes | 39.9 million | none | 8.4 kB |
+
+The tracker and all its working memory take 1 366 kB of the buffer. Looking
+over the 700 kB of tables for changed bits (section 26) takes 6.0 million
+instructions.
+
+In 0.1.0 a frame took 112.9 million instructions. `node run.mjs --stages`
+counts the parts of a frame. "Before" is this version with its working
+memory already lent and detection still as it was in 0.1.0, when a frame
+took 111.9 million:
+
+| Part of a frame | Before | Now |
+|---|---|---|
+| Background mesh | 28.4 million | 14.7 million |
+| Segmentation into blobs | 63.2 million | 19.5 million |
+| Centroids of 64 stars | 18.3 million | 7.6 million |
+| Identification | 1.3 million | 1.3 million |
+| Identification, catalog read in place | | 1.3 million |
+
+The bits did not change with the count: the recorded digest of a frame's
+detections and solution is the one of 0.1.0. What changed is how the same
+numbers are reached. The statistics of a mesh cell are taken from a count of
+its pixel values instead of a sorted copy of them; a pixel that is darker
+than the lowest threshold anywhere between its two mesh knots is passed over
+without arithmetic; and the background under a centroid window is read from
+the knots of its columns, which were already worked out. Each gives what
+the slower way gave, sum for sum in the same order (`docs/algorithms.md`).
+A catalog read in place costs the identification 1 % more than a decoded
+one.
 
 An emulator counts instructions. It has no caches, no memory wait states
 and no notion of how many cycles a double-precision division takes, so this
 is not a time. As a floor: a core that retired one instruction per cycle at
-480 MHz would need 0.24 s a frame, and a real one will need more.
+480 MHz would need 0.09 s a frame, and a real one will need more.
+
+`examples/bare-metal-c` is the same again as a C program: `main.c` and a
+start-up file compiled with `arm-none-eabi-gcc` and linked against the
+library built without the standard library and without an allocator. It
+makes the tracker in a static buffer, solves the two frames and compares
+the quaternions, which are the build machine's bit for bit. No allocator
+symbol is in the library or in the image.
 
 ## 21. A million fields
 
@@ -737,43 +787,45 @@ of field use them up without ever being accepted:
 
 | Field | Fields | Triads, pyramids at most | Time, worst | Heap, peak |
 |---|---|---|---|---|
-| The sky | 40 | 24, 1 | 0.23 ms | 40 kB |
-| 64 points scattered at random, no sky | 400 | 364, 1 | 0.52 ms | 38 kB |
-| The sky mirrored left to right | 400 | 364, 7 | 0.73 ms | 38 kB |
+| The sky | 40 | 24, 1 | 0.21 ms | 55 kB |
+| 64 points scattered at random, no sky | 400 | 364, 1 | 0.80 ms | 40 kB |
+| The sky mirrored left to right | 400 | 364, 7 | 0.78 ms | 40 kB |
 
 The mirrored sky is the hardest case there is for the lookups: every angle
 between two stars is in the index, so each finds as many candidates as it
 ever can, and only the handedness check tells a triangle from its mirror
 image. None of the 800 fields was given an attitude. A search that fails
-costs about three times one that succeeds, and no more memory.
+costs about four times one that succeeds, and no more memory.
 
 Detection is different. Its time and memory follow what is in the frame:
 
 | Frame, 1024 x 1024 | Frames | Blobs at most | Time, worst | Heap, peak |
 |---|---|---|---|---|
-| The sky | 40 | 2 676 | 9.7 ms | 668 kB |
-| the same with 0.1 % hot pixels and 5 particle tracks | 12 | 3 613 | 9.2 ms | 668 kB |
-| 2 % hot pixels and 1 000 particle tracks | 12 | 20 920 | 17.5 ms | 5 141 kB |
-| 10 000 stars on a grid | 1 | 10 404 | 37.8 ms | 5 345 kB |
-| Every pixel at random, 0 to 4 095 | 6 | 0 | 8.7 ms | 29 kB |
-| Saturated everywhere | 1 | 0 | 5.6 ms | 29 kB |
+| The sky | 40 | 2 676 | 4.6 ms | 669 kB |
+| the same with 0.1 % hot pixels and 5 particle tracks | 12 | 3 613 | 5.5 ms | 669 kB |
+| 2 % hot pixels and 1 000 particle tracks | 12 | 20 920 | 13.8 ms | 5 142 kB |
+| 10 000 stars on a grid | 1 | 10 404 | 21.6 ms | 5 142 kB |
+| Every pixel at random, 0 to 4 095 | 6 | 0 | 5.7 ms | 30 kB |
+| Saturated everywhere | 1 | 0 | 5.2 ms | 30 kB |
 
-So the 668 kB of section 7 is what a frame of the sky needs, and it is
+So the 669 kB of section 7 is what a frame of the sky needs, and it is
 not a bound: the detector keeps a record of about 100 bytes for every run
 of bright pixels in a row, and a frame full of hot pixels has many. The
 time goes with the number of blobs that pass the shape tests and get a
 centroid, which is why ten thousand clean stars cost more than twenty
-thousand hot pixels. A frame with no structure at all is the cheapest.
+thousand hot pixels. A frame with no structure at all costs about what
+the sky does: the background mesh and the pass over the pixels are the
+same, and they are most of the time.
 
 `DetectConfig::max_runs` is the bound. A frame with more runs is refused
 with an error before any more memory is taken. Set to 8 192:
 
 | Frame | Outcome | Time, worst | Heap, peak |
 |---|---|---|---|
-| The sky | as before | 9.6 ms | 668 kB |
-| the same with 0.1 % hot pixels and 5 particle tracks | as before | 8.9 ms | 668 kB |
-| 2 % hot pixels and 1 000 particle tracks | refused | 6.3 ms | 1 786 kB |
-| 10 000 stars on a grid | refused | 3.9 ms | 1 786 kB |
+| The sky | as before | 4.1 ms | 669 kB |
+| the same with 0.1 % hot pixels and 5 particle tracks | as before | 3.5 ms | 669 kB |
+| 2 % hot pixels and 1 000 particle tracks | refused | 4.9 ms | 1 787 kB |
+| 10 000 stars on a grid | refused | 3.0 ms | 1 787 kB |
 
 The default is 400 000, which refuses nothing the stress sweeps of section
 4 use and bounds little. Flight software short of memory should set it
@@ -782,6 +834,91 @@ from its own detector's worst hot-pixel count.
 The times are from a desktop processor and only their ratios carry over.
 No frame was built to make one centroid slow: a centroid looks at a window
 of at most 39 pixels across, whatever the blob.
+
+## 25. In lent memory
+
+A flight computer may have no allocator, or may not let one be used after
+start-up. `StarTracker::in_place` reads the catalog and the index where they
+lie and `StarTracker::update_in` solves a frame in memory the caller lends,
+sized by `StarTracker::scratch_layout`. `tests/lent_memory.rs` runs one
+tracker of each kind over the same frames, with a counting allocator
+underneath: 12 frames at each size that turn at half a degree a second and
+jump to another part of the sky halfway, so that both search, track, coast
+and search again.
+
+| Frame | Working memory lent | Allocations per frame | Same bits as the tracker on the heap |
+|---|---|---|---|
+| 512 x 512 | 1 325 kB | 0 | yes |
+| 1024 x 1024 | 1 365 kB | 0 | yes |
+| 2048 x 2048 | 4 022 kB | 0 | yes |
+
+"Same bits" is the event, the quaternion, the residual, the acceptance
+bound and every matched star of every frame. The same holds with the
+velocity for aberration set and with a gyro alongside and a rolling
+shutter, and for the search on its own.
+
+The memory lent is fixed when the tracker is made and is what a frame can
+need at the most: the working memory does not grow with what is in the
+frame. A megapixel takes 1.4 MB where a frame of the sky takes 0.7 MB on
+the heap, because room is kept for the most runs of bright pixels a frame
+may hold (one for every 128 pixels, and no fewer than 8 192) and for every
+star of the catalog around a candidate attitude; `Limits` lowers both for
+a camera whose worst frame is known. A frame with more runs than the limit
+is refused, as in section 24.
+
+A catalog read in place gives the stars `Catalog::parse` gives, bit for bit,
+also with proper motion and aberration applied (checked for all 5 923). It
+works a star out in full, with its square root, only when the stored
+direction is near enough to the field: 77 stars for each candidate attitude
+on average, where the field holds 44 and the catalog 5 923. On the emulated
+Cortex-M7 the identification costs 1 % more than with a decoded catalog
+(section 20).
+
+## 26. Tables looked over again
+
+The checksums of a catalog and an index are verified when they are opened
+(section 22). A bit that changes afterwards, in memory, was not noticed in
+0.1.0. `StarTracker::scrub` reads both tables again and compares them with
+the checks in their files, headers included; `scrub_step` does it a piece
+at a time, to fit between frames. A catalog decoded onto the heap is
+compared with a check taken when the tracker last wrote it.
+`tests/scrub.rs`:
+
+| Table | Bits flipped, one at a time | Refused when opened | Found by the scrub | Missed |
+|---|---|---|---|---|
+| Index, 558 kB | 20 000 | 0 | 20 000 | 0 |
+| Catalog read in place, 142 kB | 20 000 | 7 | 19 993 | 0 |
+| Decoded catalog, 5 923 stars | 2 000 | | 2 000 | 0 |
+
+The flipped tables were opened without the pass over their records, as if
+the bit had changed after the table was in use; the seven refused at once
+had the bit in a header. A CRC-32 finds every single changed bit and every
+burst of up to 32, and misses one change in four thousand million among the
+rest.
+
+The scrub says that a table has changed. It does not repair it: keep a
+second copy, or reload. It reads memory and so finds a bit that changed
+there; a processor that computes wrongly is not something it can see.
+
+## 27. A dark frame and bad pixels
+
+`preprocess::Preprocess` subtracts a dark frame and replaces each pixel on a
+list by the median of its neighbors that are not on it, in the frame where
+it lies or into a second buffer. `tests/preprocess.rs` gives 40 simulated
+frames a fixed pattern of 0 to 300 counts, twenty times the read noise and
+different for every pixel, and 2 997 pixels stuck at full scale or at zero:
+
+| Frame | Solved, of 40 | Hot pixels turned away per frame |
+|---|---|---|
+| clean | 40 | |
+| as the detector delivers it | 0 | 1 489 |
+| corrected | 40 | 0 |
+
+Outside the listed pixels a corrected frame is the clean one, count for
+count. The attitude of a corrected frame is within 1.9 arcseconds of the
+clean frame's: a replaced pixel under a star moves its centroid. The
+pattern here was made to spoil the frames; a real detector's dark frame and
+bad-pixel map have to be measured, and none was.
 
 ## Supporting tests
 
@@ -806,6 +943,10 @@ of at most 39 pixels across, whatever the blob.
 | Whole application | `web/e2e/app.spec.ts` (Playwright) | 11 scenarios in each of three browser engines: lock and slew, loss of lock, sequence tracking, bundled frames with and without a field of view, validation suites, recorded video tracked and exported, design prediction against the simulator, what blinds a camera along an orbit, manual, a mirrored image, a phone-width screen |
 | A mirrored frame is refused | `tests/mirrored_image.rs` | 60 of 60 refused; 60 of 60 solved once flipped back |
 | Python interface equals the command line | `crates/asterope-py/tests` | 7 tests; the same attitude from the same onboard files |
+| The frames that ship with the workbench stay solved | `crates/asterope-cli/tests/bundled_frames.rs` | the photograph and the meteor-camera frame, solved blind: same lens, field within 0.05 degrees, pointing within 0.02 degrees and no larger residual than on record |
+| The C interface keeps to its memory | `asterope-ffi/tests/in_place.rs` under Miri | a tracker made in a caller's buffer, frames, matches, scrub and preprocessing: no undefined behaviour found |
+| A C program runs the tracker without an allocator | `examples/bare-metal-c` under QEMU | both frames to the build machine's bits |
+| Every command in the documentation runs | `scripts/check-doc-commands.mjs` | each `asterope` line of the documents, in order; the onboard files it builds are the shipped ones byte for byte |
 
 **On "panic-free".** The core crates deny `unwrap`, `expect`, `panic!` and
 slice indexing through Clippy, and the robustness tests run with overflow
@@ -1006,14 +1147,27 @@ Median over 40 frames, 1024 x 1024, default sensor. Native figures are in
 | Detection and centroiding | 12.5 ms |
 | Identification and attitude | 0.3 ms |
 
+The browser figures were measured with 0.1.0 and not again; natively
+detection went from 8.0 ms to 3.9 ms in 0.2.0.
+
 The browser spreads Monte Carlo trials over up to four workers; 100 trials
 take about 4 seconds on the development machine.
 
 ## Not verified
 
-- The GitHub Actions workflow runs every check here on Linux: the tests, the
-  emulated processor, the C example, the Python package and the three
-  browsers. macOS was not tried, and neither was any ARM host.
+- The checks of this version were run on one Windows machine, with the
+  emulated processor under QEMU on Linux. The GitHub Actions workflow, which
+  ran every check of 0.1.0 on Linux, now also tests on macOS on Arm, builds
+  with Rust 1.88, runs the C interface under Miri, builds the C firmware
+  with the distribution's `arm-none-eabi-gcc` and audits the dependencies;
+  those jobs have not run yet, and their first results are not in this
+  document.
+- The RISC-V build links, with and without an allocator, and has never been
+  executed: no RISC-V emulator was installed where the checks ran.
+- The real frames under "Real cameras" were solved by hand for 0.1.0 and
+  are not in the repository. No test runs them again; only the two frames
+  that ship with the workbench are tested on every change
+  (`crates/asterope-cli/tests/bundled_frames.rs`).
 - Nothing has run on flight hardware or on any microcontroller. The embedded
   build runs under an emulator (section 20), which shows the arithmetic is
   the same and says nothing about time.
@@ -1027,10 +1181,21 @@ take about 4 seconds on the development machine.
 - No real lens was calibrated; the calibration is tested on simulated
   measurements only.
 - The C example was compiled with MSVC on Windows and with the system
-  compiler on Linux, and with nothing else.
+  compiler on Linux, and with nothing else. The C firmware was compiled
+  with `arm-none-eabi-gcc` 13.3 and run under QEMU; it has run on no board.
+- Miri checked the C interface on a 64 x 64 frame with a few hundred stars,
+  which exercises every function that touches the caller's memory. It did
+  not run a megapixel frame, which it would take hours over, and it says
+  nothing about C code that calls the interface wrongly.
+- The dark frame and the bad-pixel list of section 27 are made-up patterns.
+  No detector's own were measured.
+- The scrub of section 26 was tested by changing bits in copies of the
+  tables. No memory was irradiated.
 - The photometric constant behind the Design bench is a textbook value and
   was not compared with an instrument.
-- No FITS file from a real instrument was tested; the reader is covered by
+- The FITS files of one kind of real instrument were read: the four-frame
+  files of the Global Meteor Network cameras under "Real cameras". No other
+  instrument's files were tried; beyond those the reader is covered by
   generated and corrupted files and by the bundled synthetic frame.
 - EXIF field-of-view prefill is unit-tested but was not exercised with a
   camera original.

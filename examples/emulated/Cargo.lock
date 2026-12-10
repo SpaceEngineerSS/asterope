@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "asterope-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libm",
 ]
@@ -12,6 +12,14 @@ dependencies = [
 [[package]]
 name = "asterope-emulated"
 version = "0.1.0"
+dependencies = [
+ "asterope-core",
+ "asterope-ffi",
+]
+
+[[package]]
+name = "asterope-ffi"
+version = "0.2.0"
 dependencies = [
  "asterope-core",
 ]

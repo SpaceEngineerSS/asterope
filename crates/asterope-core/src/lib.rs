@@ -12,14 +12,18 @@
 // `!(a > b)` is used on purpose: it is also true when either side is NaN.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
 pub mod attitude;
 mod bytes;
+#[cfg(feature = "alloc")]
 pub mod calib;
+#[cfg(feature = "alloc")]
 pub mod calibrate;
 pub mod camera;
 pub mod catalog;
+#[cfg(feature = "alloc")]
 pub mod design;
 pub mod detect;
 pub mod ephem;
@@ -31,10 +35,14 @@ pub mod lis;
 pub mod math;
 pub mod orbit;
 pub mod pipeline;
+pub mod preprocess;
+#[cfg(feature = "alloc")]
 pub mod rng;
+pub mod scratch;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod solar;
+#[cfg(feature = "alloc")]
 pub mod stack;
 pub mod track;
 #[cfg(feature = "validation")]

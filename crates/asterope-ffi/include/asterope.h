@@ -23,6 +23,8 @@ typedef enum AsteropeStatus {
   // The pixel count does not match the camera.
   ASTEROPE_STATUS_INVALID_FRAME = 6,
   ASTEROPE_STATUS_INVALID_PARAMETER = 7,
+  // The memory set aside for the tracker is too small.
+  ASTEROPE_STATUS_OUT_OF_SCRATCH = 8,
 } AsteropeStatus;
 
 typedef enum AsteropeEvent {
@@ -39,7 +41,8 @@ typedef enum AsteropeEvent {
 typedef struct AsteropeTracker AsteropeTracker;
 
 // Pinhole or equidistant camera with Brown-Conrady distortion. The
-// principal point is the frame center and pixels are square.
+// principal point is the frame center and pixels are square;
+// `asterope_tracker_set_intrinsics` changes that for a calibrated camera.
 typedef struct AsteropeCamera {
   uint32_t width;
   uint32_t height;
@@ -113,7 +116,8 @@ typedef struct AsteropeAided {
 extern "C" {
 #endif // __cplusplus
 
-// Creates a tracker.
+#if !defined(ASTEROPE_BARE_METAL)
+// Creates a tracker on the heap.
 //
 // The catalog is decoded into memory and may be released afterwards. The
 // index is used in place.
@@ -129,13 +133,61 @@ enum AsteropeStatus asterope_tracker_new(const struct AsteropeCamera *camera,
                                          const uint8_t *index,
                                          size_t index_len,
                                          struct AsteropeTracker **out);
+#endif
 
-// Releases a tracker. A null pointer is ignored.
+#if !defined(ASTEROPE_BARE_METAL)
+// Releases a tracker made by `asterope_tracker_new`. A null pointer and a
+// tracker made by `asterope_tracker_init`, whose memory is the caller's,
+// are left alone.
 //
 // # Safety
 //
-// `tracker` must come from `asterope_tracker_new` and must not be used again.
+// `tracker` must come from `asterope_tracker_new` or
+// `asterope_tracker_init` and must not be used again.
 void asterope_tracker_free(struct AsteropeTracker *tracker);
+#endif
+
+// Writes to `bytes` the size of the buffer `asterope_tracker_init` needs
+// for this camera and these tables. The buffer must be aligned as a
+// `uint64_t` is.
+//
+// # Safety
+//
+// `camera` and `bytes` must be valid pointers, and `catalog` and `index`
+// must point to `catalog_len` and `index_len` readable bytes.
+enum AsteropeStatus asterope_tracker_size(const struct AsteropeCamera *camera,
+                                          const uint8_t *catalog,
+                                          size_t catalog_len,
+                                          const uint8_t *index,
+                                          size_t index_len,
+                                          size_t *bytes);
+
+// Builds a tracker in `buffer` and nowhere else. The catalog and the
+// index are both read where they are, after their checksums were
+// verified; tables whose headers carry no check of their own are refused.
+// Frames are then solved without any request for memory. Nothing needs to
+// be released: the tracker is gone when the buffer is.
+//
+// Fails with `ASTEROPE_STATUS_OUT_OF_SCRATCH` when `buffer_len` is less
+// than `asterope_tracker_size` gives, and with
+// `ASTEROPE_STATUS_INVALID_PARAMETER` when the buffer is not aligned as a
+// `uint64_t` is.
+//
+// # Safety
+//
+// `buffer` must point to `buffer_len` writable bytes that nothing else
+// uses while the tracker lives. `camera` and `out` must be valid pointers.
+// `catalog` and `index` must point to `catalog_len` and `index_len`
+// readable bytes that stay valid and unchanged for as long as the tracker
+// is used.
+enum AsteropeStatus asterope_tracker_init(void *buffer,
+                                          size_t buffer_len,
+                                          const struct AsteropeCamera *camera,
+                                          const uint8_t *catalog,
+                                          size_t catalog_len,
+                                          const uint8_t *index,
+                                          size_t index_len,
+                                          struct AsteropeTracker **out);
 
 // Processes the frame taken `dt` seconds after the previous one: solved
 // from the predicted attitude when one is known, by a lost-in-space search
@@ -192,6 +244,62 @@ void asterope_tracker_set_velocity(struct AsteropeTracker *tracker,
                                    double vx_km_s,
                                    double vy_km_s,
                                    double vz_km_s);
+
+// Replaces the focal lengths and the principal point, in pixels, by those
+// of a calibration: `fx` and `fy` along the rows and the columns, `cx` and
+// `cy` the pixel the optical axis meets, counted from the center of the
+// top-left pixel. The distortion given when the tracker was made is kept.
+//
+// # Safety
+//
+// `tracker` must be live and not in use by another call.
+enum AsteropeStatus asterope_tracker_set_intrinsics(struct AsteropeTracker *tracker,
+                                                    double fx,
+                                                    double fy,
+                                                    double cx,
+                                                    double cy);
+
+// Looks the stored index and catalog over for bits that have changed
+// since the tracker was made, as radiation changes them. Returns
+// `ASTEROPE_STATUS_INVALID_INDEX` or `ASTEROPE_STATUS_INVALID_CATALOG` for
+// the table that no longer agrees with its check.
+//
+// # Safety
+//
+// `tracker` must be live.
+enum AsteropeStatus asterope_tracker_scrub(const struct AsteropeTracker *tracker);
+
+// The same check a piece at a time, to fit between frames: reads up to
+// `budget` bytes of the tables. `finished` is set to 1 when the pass is
+// complete, and the status is then its outcome; until then it is set to 0
+// and the status is `ASTEROPE_STATUS_OK`. The next call after a finished
+// pass starts a new one.
+//
+// # Safety
+//
+// `tracker` must be live and not in use by another call, and `finished`
+// must be valid.
+enum AsteropeStatus asterope_tracker_scrub_step(struct AsteropeTracker *tracker,
+                                                size_t budget,
+                                                uint32_t *finished);
+
+// Takes out of a frame, where it lies, what the detector adds to it: the
+// dark frame is subtracted and each bad pixel takes the median of its good
+// neighbors. `dark` holds one value for each pixel, or is null for none.
+// `bad` holds `bad_count` pixel positions, `y * width + x`, in ascending
+// order, or is null with a count of zero.
+//
+// # Safety
+//
+// `pixels` must point to `width * height` writable values, `dark` to as
+// many readable ones or be null, and `bad` to `bad_count` readable values
+// or be null with a count of zero.
+enum AsteropeStatus asterope_preprocess(uint16_t *pixels,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        const uint16_t *dark,
+                                        const uint32_t *bad,
+                                        size_t bad_count);
 
 // Turns on gyro aiding. `angle_random_walk` is in degrees per root second,
 // `rate_random_walk` in degrees per second per root second, `row_time` the

@@ -6,8 +6,19 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+default = ["heap"]
+# The tracker on the heap, as an operating system would run it.
+heap = ["asterope-core/alloc"]
+# The tracker in a buffer set aside at link time, through the C interface:
+# no allocator in the image. Build with `--no-default-features --features lent`.
+lent = ["dep:asterope-ffi"]
+# Also count the instructions of each part of a frame.
+stages = ["heap"]
+
 [dependencies]
-asterope-core = { path = "../../crates/asterope-core" }
+asterope-core = { path = "../../crates/asterope-core", default-features = false }
+asterope-ffi = { path = "../../crates/asterope-ffi", default-features = false, features = ["bare-metal", "panic-halt"], optional = true }
 
 [build-dependencies]
 asterope-core = { path = "../../crates/asterope-core", features = ["sim"] }

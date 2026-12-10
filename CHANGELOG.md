@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+The flight core without an allocator, and less than half the work a frame.
+Detections and attitudes are the bits of 0.1.0: the recorded digest of the
+reference frame did not change, natively, in WebAssembly and on the
+emulated Cortex-M7.
+
+### Core
+
+- A frame is solved in memory the caller lends, with no request to an
+  allocator: `StarTracker::in_place` and `update_in`, `solve_in`,
+  `update_aided_in`; `detect_in`, `identify_in`, `solve_frame_in`. The
+  memory is described by `scratch::ScratchLayout` and lent as
+  `ScratchParts`. The functions that return vectors run the same code on
+  memory that grows, so both give the same bits.
+- Without default features the crate needs no allocator at all (feature
+  `alloc`, on by default).
+- `catalog::CatalogView` reads a catalog in place, giving the stars
+  `Catalog::parse` gives bit for bit, also with proper motion and
+  aberration; the solver takes either through the `Stars` trait.
+- `StarTracker::scrub` and `scrub_step` look the index and the catalog over
+  again for bits that changed in memory. `CatalogView::parse_strict` and
+  `PairIndex::from_bytes_strict` refuse a file whose header has no check.
+- A frame takes 38 % of the instructions it took on an emulated
+  Cortex-M7 (43 million against 113 million), by three changes to
+  detection that leave every bit as it was: mesh statistics from counts instead of a
+  sort, dark pixels passed over with one comparison, and the background
+  under a centroid window read from the column table.
+- `DetectConfig::flight` and `SolverConfig::flight`: settings that bound
+  the working memory.
+- `preprocess::Preprocess`: a dark frame subtracted and bad pixels replaced
+  before detection.
+- `StarTracker::set_camera`, for a camera from a calibration.
+- Feature `soft-float`, for the interpreter Miri.
+
+### Library and tools
+
+- C interface: `asterope_tracker_init` builds a tracker in the caller's
+  buffer (`asterope_tracker_size` gives the size), and the library builds
+  `no_std` and without an allocator with `--no-default-features --features
+  bare-metal,panic-halt`. Also `asterope_tracker_scrub`,
+  `asterope_tracker_scrub_step`, `asterope_tracker_set_intrinsics`,
+  `asterope_preprocess`. `examples/bare-metal-c` is C firmware for a
+  Cortex-M7 that runs under QEMU.
+- New crate `asterope-catalog` holds the built-in catalog once. The command
+  line names it: `asterope build-index --builtin hip65`, `--catalog
+  builtin:hip65`, and `asterope catalog --builtin hip65 --out FILE` writes
+  it to a file.
+- `examples/emulated` also runs without an allocator (`node run.mjs
+  --lent`) and counts the parts of a frame (`--stages`).
+- Tests: the two real frames that ship with the workbench are solved blind
+  on every run and compared with the values on record; the C interface runs
+  under Miri; every command in the documentation is run.
+- Continuous integration also builds with Rust 1.88, tests on macOS on Arm
+  and audits the dependencies.
+
+### Breaking
+
+- `AsteropeError` is `#[non_exhaustive]` and has a variant `OutOfScratch`.
+- `data/hip65.astc` moved to `crates/asterope-catalog/data/hip65.astc`.
+- `StarTracker::catalog` returns a `CatalogStore`, which is the decoded
+  catalog or one read in place.
+- `track::TrackScene` and the functions that took `&Catalog` are generic
+  over the `Stars` trait; code that passes a `Catalog` compiles unchanged.
+- `asterope_tracker_free` leaves alone a tracker made by
+  `asterope_tracker_init`.
+
 ## 0.1.0 (2026-11-24)
 
 First public version.

@@ -12,7 +12,7 @@ use asterope_core::pipeline::SolverConfig;
 use asterope_core::sim::SensorModel;
 use asterope_core::validation::{percentile, run_trial, Scenario, TrialClass};
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const TRIALS: u64 = 150;
 
 struct Measured {

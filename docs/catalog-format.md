@@ -1,6 +1,7 @@
 # Asterope Catalog v1 (`.astc`)
 
-A compact, little-endian star table. The shipped file is `data/hip65.astc`:
+A compact, little-endian star table. The catalog built into the tools is `hip65.astc`, in
+`crates/asterope-catalog/data`:
 8 870 Hipparcos stars with V <= 6.5, 212 912 bytes.
 
 ## Layout
@@ -16,7 +17,7 @@ A compact, little-endian star table. The shipped file is `data/hip65.astc`:
 | 12 | `f32` | Epoch of the positions, Julian year (2000.0) |
 | 16 | `f32` | Faintest magnitude in the file |
 | 20 | `u32` | CRC-32 (IEEE 802.3) of the record payload |
-| 24 | `u32` | CRC-32 of the 32 header bytes with this field taken as zero; zero in files written before it existed, which are accepted |
+| 24 | `u32` | CRC-32 of the 32 header bytes with this field taken as zero; zero in files written before it existed, which `Catalog::parse` accepts and `CatalogView::parse_strict` refuses |
 | 28 | 4 x `u8` | Reserved, zero |
 
 ### Record, 24 bytes
@@ -53,7 +54,7 @@ identifiers; the catalog that `xtask build-tycho` writes does.
 ## How the file is built
 
 ```
-cargo run -p xtask -- build-catalog data/raw/hip_vmag65.tsv data/hip65.astc
+cargo run -p xtask -- build-catalog data/raw/hip_vmag65.tsv crates/asterope-catalog/data/hip65.astc
 ```
 
 `xtask` reads a VizieR TSV export of the Hipparcos main catalogue (see
@@ -67,6 +68,13 @@ parallax and radial velocity are ignored.
 `asterope_core::catalog::Catalog::parse` validates the magic, version, record
 size, length and checksum and returns `Err` for anything else. It never
 panics on malformed input.
+
+`asterope_core::catalog::CatalogView::parse` makes the same checks and reads
+the file where it is: nothing is copied, a star is worked out when it is
+asked for, and the stars are those of `Catalog::parse` bit for bit. Records
+are read field by field, so the bytes need no particular alignment.
+`CatalogView::scrub` reads the file again later and compares it with its
+checksums.
 
 `Catalog::at_epoch(year)` returns a copy propagated to another epoch. The
 browser uses it for real photographs, so star positions match the night the

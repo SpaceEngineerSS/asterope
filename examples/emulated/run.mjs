@@ -14,7 +14,12 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const image = path.join(here, 'target/thumbv7em-none-eabihf/release/asterope-emulated');
 const qemu = process.env.QEMU ?? 'qemu-system-arm';
 
-execFileSync('cargo', ['build', '--release'], { cwd: here, stdio: 'inherit' });
+// `--lent`: the image without an allocator, the tracker in a buffer.
+const lent = process.argv.includes('--lent');
+// `--stages`: also what each part of a frame costs.
+const stages = process.argv.includes('--stages');
+const features = lent ? ['--no-default-features', '--features', 'lent'] : stages ? ['--features', 'stages'] : [];
+execFileSync('cargo', ['build', '--release', ...features], { cwd: here, stdio: 'inherit' });
 const run = spawnSync(
   qemu,
   ['-M', 'mps2-an500', '-nographic', '-semihosting-config', 'enable=on,target=native', '-icount', 'shift=0', '-kernel', image],

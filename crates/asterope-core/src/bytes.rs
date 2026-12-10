@@ -21,10 +21,6 @@ impl<'a> Reader<'a> {
         self.take().map(u16::from_le_bytes)
     }
 
-    pub fn i16(&mut self) -> Result<i16, AsteropeError> {
-        self.take().map(i16::from_le_bytes)
-    }
-
     pub fn u32(&mut self) -> Result<u32, AsteropeError> {
         self.take().map(u32::from_le_bytes)
     }
@@ -64,13 +60,45 @@ pub(crate) fn header_intact(bytes: &[u8], len: usize, field: usize) -> bool {
     }
 }
 
-fn step(mut crc: u32, byte: u8) -> u32 {
-    crc ^= u32::from(byte);
-    for _ in 0..8 {
-        let mask = (crc & 1).wrapping_neg();
-        crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+/// The stored header check equal to the computed one. A file without a
+/// check is refused.
+pub(crate) fn header_sealed(bytes: &[u8], len: usize, field: usize) -> bool {
+    let stored = bytes
+        .get(field..field + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes);
+    matches!(stored, Some(value) if value != 0 && header_crc(bytes, len, field) == Some(value))
+}
+
+const fn table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        // The loop bound keeps the index inside the table.
+        #[allow(clippy::indexing_slicing)]
+        {
+            table[byte] = crc;
+        }
+        byte += 1;
     }
-    crc
+    table
+}
+
+static TABLE: [u32; 256] = table();
+
+fn step(crc: u32, byte: u8) -> u32 {
+    let entry = TABLE
+        .get(((crc ^ u32::from(byte)) & 0xff) as usize)
+        .copied()
+        .unwrap_or(0);
+    (crc >> 8) ^ entry
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {
@@ -79,4 +107,78 @@ pub fn crc32(bytes: &[u8]) -> u32 {
         crc = step(crc, *byte);
     }
     !crc
+}
+
+/// Outcome of looking over stored bytes for changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubStatus {
+    /// More bytes remain; call again.
+    Pending,
+    /// Every byte was read and the check agrees.
+    Clean,
+    /// The bytes no longer give the check they were stored with.
+    Corrupt,
+}
+
+/// A check of stored bytes against their CRC-32 that can be carried out a
+/// piece at a time, between frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scrub {
+    crc: u32,
+    done: usize,
+}
+
+impl Default for Scrub {
+    fn default() -> Self {
+        Scrub::new()
+    }
+}
+
+impl Scrub {
+    pub const fn new() -> Scrub {
+        Scrub {
+            crc: 0xFFFF_FFFF,
+            done: 0,
+        }
+    }
+
+    /// Takes more bytes into the running check.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn fold(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.crc = step(self.crc, *byte);
+        }
+        self.done = self.done.saturating_add(bytes.len());
+    }
+
+    /// The check of the bytes taken so far.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn value(&self) -> u32 {
+        !self.crc
+    }
+
+    /// Bytes read since the pass began.
+    pub fn done(&self) -> usize {
+        self.done
+    }
+
+    /// Reads up to `budget` more bytes of `payload`. Once the last byte is
+    /// read the result is compared with `expected` and the pass starts over.
+    pub(crate) fn step(&mut self, payload: &[u8], expected: u32, budget: usize) -> ScrubStatus {
+        let end = self.done.saturating_add(budget).min(payload.len());
+        for byte in payload.get(self.done..end).unwrap_or(&[]) {
+            self.crc = step(self.crc, *byte);
+        }
+        self.done = end;
+        if self.done < payload.len() {
+            return ScrubStatus::Pending;
+        }
+        let clean = !self.crc == expected;
+        *self = Scrub::new();
+        if clean {
+            ScrubStatus::Clean
+        } else {
+            ScrubStatus::Corrupt
+        }
+    }
 }

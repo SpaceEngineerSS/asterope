@@ -22,7 +22,7 @@ how one works.
 
 | | For | Start here |
 |---|---|---|
-| **Library** | Flight or ground software. Rust, `no_std`, or C through a header. Frame in, quaternion out. | `docs/integration.md` |
+| **Library** | Flight or ground software. Rust, `no_std`, with or without an allocator, or C through a header, also on bare metal. Frame in, quaternion out. | `docs/integration.md` |
 | **Command line** | Solving photographs and frame sequences, calibrating a lens, building the onboard index, walking an orbit. | `asterope help` |
 | **Python** | Notebooks and ground tools. NumPy arrays in, quaternions out. | `docs/python.md` |
 | **Workbench** | Seeing it work in a browser: simulate a sensor, drop in a photograph or a video, design a camera, lay out an orbit. | [spaceengineerss.github.io/asterope](https://spaceengineerss.github.io/asterope/), or `npm run dev` in `web/` |
@@ -113,8 +113,9 @@ Every figure below is produced by a test in this repository;
 | Real meteor camera, 54 degree lens | 8 of 9 frames (one overcast); center declination 8.51 against 8.52 degrees, scale 24.0 against 24.03 px per degree |
 | Real star tracker test frames, 11 degree field (ESA) | 8 of 8; the same field of view to 0.02 degrees on every frame |
 | Onboard index, 558 kB, searched in place | 99.62 % (interval 99.48-99.73 %), 0 false positives |
-| Flash on a Cortex-M7 | 64 kB code, 702 kB index and catalog |
-| Heap per 1024 x 1024 frame | 668 kB peak, about 25 allocations |
+| Flash on a Cortex-M7 | 67 kB code, 703 kB index and catalog |
+| Heap per 1024 x 1024 frame | 669 kB peak, about 20 allocations |
+| The same frame in lent memory, no allocator | 1 365 kB lent once, 0 allocations, the same bits |
 | Aberration at 34 km/s | 17.4″ error uncorrected, 0.8″ corrected |
 | Stacking 8 frames, 6 ms exposure | locks on 12 of 24 sequences against 4 of 24 single frames |
 | Design prediction against the simulator, five cameras | star counts within 8 %, lock rate within 6 points, accuracy across the boresight within 35 % |
@@ -130,7 +131,9 @@ Every figure below is produced by a test in this repository;
 | Trailed stars kept, 2 degrees a second at 0.1 s | 98.7 % lock against 1.3 % when trails are rejected |
 | A revolution at 550 km, looking away from the Earth | stars 82.8 % of the time, attitude 97.9 % with the gyro; longest gap 640 s |
 | A million fields without a sky, and a million with one | no attitude for the first; none over 0.1 degrees off for the second (upper bound 3.7e-6 each) |
-| The flight path on an emulated Cortex-M7 (QEMU) | the same quaternion bits as the desktop; 113 million instructions, 1.0 MB of arena and 9.8 kB of stack a frame |
+| The flight path on an emulated Cortex-M7 (QEMU) | the same quaternion bits as the desktop; 43 million instructions a frame, or 40 million without an allocator, in Rust and from C firmware |
+| Bits flipped in the tables after they were opened, 20 000 in each | every one found by the scrub |
+| A detector's dark pattern and 2 997 bad pixels, 40 frames | 0 solved as delivered, 40 once corrected |
 | Frames built to cost the most | a failed search takes 3 times a successful one and no more memory; detection memory is bounded by a setting (`docs/validation.md`, section 24) |
 | Bits flipped in the index and catalog files, 40 896 single flips | every one refused by a checksum |
 | Against tetra3 on the ESA frames | 8 of 8 agree, median difference 2.4″ |
@@ -200,7 +203,7 @@ asterope solve photo.jpg                       # field of view searched
 asterope solve frame.fits --fov 14
 asterope simulate --out frame.fits --ra 83.8 --dec -5.4 --fov 14
 asterope calibrate frames/ --fov 40 --out camera.toml
-asterope build-index data/hip65.astc cam.asti --fov 14 --catalog-out cam.astc
+asterope build-index --builtin hip65 cam.asti --fov 14 --catalog-out cam.astc
 asterope replay frames/ --camera camera.toml --out attitude.csv
 asterope orbit --altitude 550 --inclination 97.6
 asterope validate --trials 10000 --sweep --stress 300 --profiles 10000
@@ -233,6 +236,7 @@ crates/asterope-core   no_std core: math, catalog, camera, detection, pair
                       filter, stacking, calibration, aberration, refraction,
                       Sun, Moon and planets, orbit, design; the StarTracker
                       object; simulator and validation suites as features
+crates/asterope-catalog the built-in catalog: 8 870 Hipparcos stars to V 6.5, 213 kB
 crates/asterope-io     no_std FITS reader and writer
 crates/asterope-ffi    C interface: asterope.h, static and shared library
 crates/asterope-py     Python package (PyO3, NumPy)
@@ -240,8 +244,8 @@ crates/asterope-cli    the asterope command
 crates/asterope-wasm   WebAssembly bindings for the workbench
 examples/embedded     bare-metal build for size measurement
 examples/emulated     the flight path on an emulated Cortex-M7 (QEMU)
+examples/bare-metal-c C firmware for the same processor, no allocator
 xtask                 catalog builder
-data/hip65.astc        8 870 Hipparcos stars to V 6.5, 213 kB
 data/hip80.astc        41 394 Hipparcos stars to V 8 (data/PROVENANCE.md)
 data/flight-14deg.*   onboard index and catalog for the reference camera
 web/                  the workbench, unit and end-to-end tests

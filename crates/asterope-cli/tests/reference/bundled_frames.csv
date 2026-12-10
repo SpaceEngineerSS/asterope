@@ -1,0 +1,3 @@
+file,equidistant,fov_x_deg,k1,ra_deg,dec_deg,roll_deg,rms_arcsec,matches
+orion-winter-triangle.jpg,false,52.4165,0.136039,97.864583,-1.283522,6.213305,623.826,56
+meteor-camera-usl00b.png,true,81.6817,-0.131923,208.426788,-1.476776,214.503224,301.34,78

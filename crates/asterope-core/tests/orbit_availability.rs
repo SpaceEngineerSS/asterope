@@ -16,7 +16,7 @@ use asterope_core::rng::Rng;
 use asterope_core::sim::{simulate, Gyro, SensorModel};
 use asterope_core::validation::attitude_error;
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const FRAME_PERIOD: f64 = 10.0;
 const GYRO_STEP: f64 = 0.1;
 const NOISE: GyroNoise = GyroNoise {

@@ -12,10 +12,13 @@
 //! bytes), then the k-vector (`u32` each). Version 1 is written whenever the
 //! stars fit 16 bits.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use super::{IndexConfig, IndexStar, Pair};
-use crate::bytes::{crc32, header_crc, header_intact, Reader};
+#[cfg(feature = "alloc")]
+use crate::bytes::header_crc;
+use crate::bytes::{crc32, header_intact, header_sealed, Reader};
 use crate::error::AsteropeError;
 use crate::math::{ceil, floor, Vec3};
 
@@ -41,8 +44,23 @@ pub(super) struct Layout {
     pub config: IndexConfig,
     /// Star indices take 32 bits (version 2).
     pub wide: bool,
+    /// CRC-32 of everything after the header, as the file states it.
+    pub checksum: u32,
 }
 
+/// How much of an index is checked when it is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Check {
+    /// The header only.
+    Header,
+    /// The header and the records; a header without a check of its own,
+    /// as files written before it existed have it, is accepted.
+    Whole,
+    /// As above, and a header without a check is refused.
+    Strict,
+}
+
+#[cfg(feature = "alloc")]
 fn saturate(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -63,7 +81,16 @@ impl Layout {
         stars.checked_add(pairs)?.checked_add(k)
     }
 
-    pub fn parse(bytes: &[u8], verify_checksum: bool) -> Result<Layout, AsteropeError> {
+    /// The records, which the stated check covers.
+    pub fn payload<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
+        let end = self
+            .payload_len()
+            .and_then(|len| len.checked_add(HEADER_LEN));
+        end.and_then(|end| bytes.get(HEADER_LEN..end))
+            .unwrap_or(&[])
+    }
+
+    pub fn parse(bytes: &[u8], check: Check) -> Result<Layout, AsteropeError> {
         let mut header = Reader::new(bytes, AsteropeError::IndexTruncated);
         if header.take::<4>()? != MAGIC {
             return Err(AsteropeError::IndexBadMagic);
@@ -100,20 +127,25 @@ impl Layout {
                 max_pairs,
             },
             wide: version == WIDE_VERSION,
+            checksum,
         };
         let payload_len = layout.payload_len().ok_or(AsteropeError::IndexTruncated)?;
         let payload = header
             .bytes
             .get(..payload_len)
             .ok_or(AsteropeError::IndexTruncated)?;
-        if !header_intact(bytes, HEADER_LEN, HEADER_CHECK) {
+        let intact = match check {
+            Check::Strict => header_sealed(bytes, HEADER_LEN, HEADER_CHECK),
+            Check::Header | Check::Whole => header_intact(bytes, HEADER_LEN, HEADER_CHECK),
+        };
+        if !intact {
             return Err(AsteropeError::IndexChecksumMismatch);
         }
         let too_many = !layout.wide && stars > usize::from(u16::MAX);
         if too_many || (pairs > 0 && k == 0) || !slope.is_finite() {
             return Err(AsteropeError::IndexCorrupt);
         }
-        if verify_checksum && crc32(payload) != checksum {
+        if check != Check::Header && crc32(payload) != checksum {
             return Err(AsteropeError::IndexChecksumMismatch);
         }
         Ok(layout)
@@ -140,6 +172,7 @@ impl Layout {
     }
 }
 
+#[cfg(feature = "alloc")]
 pub(super) fn encode(
     stars: &[IndexStar],
     pairs: &[Pair],
@@ -342,6 +375,27 @@ impl<'a> IndexView<'a> {
 
     fn k_at(&self, bin: usize) -> Option<usize> {
         self.k.get(bin).map(|v| u32::from_le_bytes(*v) as usize)
+    }
+
+    /// Most pairs whose separations lie within any span of `width`
+    /// radians: what one range search can return at the most.
+    pub fn most_pairs_within(&self, width: f64) -> usize {
+        let n = self.pairs.len();
+        let (mut most, mut start) = (0, 0);
+        for end in 0..n {
+            let Some(angle) = self.pairs.angle(end) else {
+                break;
+            };
+            while self
+                .pairs
+                .angle(start)
+                .is_some_and(|first| angle - first > width)
+            {
+                start += 1;
+            }
+            most = most.max(end + 1 - start);
+        }
+        most
     }
 
     /// All pairs with `lo <= angle <= hi`, located through the k-vector.

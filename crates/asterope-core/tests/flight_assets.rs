@@ -2,7 +2,7 @@
 //! camera (1024 x 1024, 14 degrees) match what the builder produces today.
 //!
 //! Regenerate with
-//! `asterope build-index data/hip65.astc data/flight-14deg.asti --fov 14
+//! `asterope build-index --builtin hip65 data/flight-14deg.asti --fov 14
 //! --stars-per-field 16 --max-angle 9.85 --catalog-out data/flight-14deg.astc`.
 
 use asterope_core::camera::Camera;
@@ -15,7 +15,7 @@ use asterope_core::sim::{simulate, SensorModel};
 use asterope_core::track::TrackEvent;
 use asterope_core::AsteropeError;
 
-const SKY: &[u8] = include_bytes!("../../../data/hip65.astc");
+const SKY: &[u8] = asterope_catalog::HIP65;
 const CATALOG: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
 const INDEX: &[u8] = include_bytes!("../../../data/flight-14deg.asti");
 

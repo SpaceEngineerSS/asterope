@@ -1,15 +1,18 @@
-﻿//! Frame-to-frame tracking: once an attitude is known, the next frame is
+//! Frame-to-frame tracking: once an attitude is known, the next frame is
 //! solved from its prediction instead of a lost-in-space search.
 
 use crate::camera::Camera;
-use crate::catalog::Catalog;
+use crate::catalog::Stars;
 use crate::detect::Detection;
+use crate::error::AsteropeError;
 use crate::index::PairIndex;
-use crate::lis::{solve_from_prior, Solution};
+#[cfg(feature = "alloc")]
+use crate::lis::Solution;
+use crate::lis::{prior_fit, reweigh, Fit, StarMatch};
 use crate::math::{atan2, cos, sin, Quat, Vec3};
-use crate::pipeline::{
-    centroid_weights, identify_detections, SolverConfig, MAX_PYRAMIDS_PER_FRAME,
-};
+use crate::pipeline::{centroid_weights_in, identify, Scene, SolverConfig, MAX_PYRAMIDS_PER_FRAME};
+use crate::scratch::Scratch;
+use crate::scratch::Work;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackConfig {
@@ -42,14 +45,21 @@ impl Default for TrackConfig {
 }
 
 /// Everything a tracking step needs besides the detections.
-#[derive(Clone, Copy)]
-pub struct TrackScene<'a> {
+pub struct TrackScene<'a, C> {
     pub camera: &'a Camera,
     pub index: &'a PairIndex<'a>,
-    pub catalog: &'a Catalog,
+    pub catalog: &'a C,
     pub config: &'a SolverConfig,
     pub track: &'a TrackConfig,
 }
+
+impl<C> Clone for TrackScene<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C> Copy for TrackScene<'_, C> {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackEvent {
@@ -63,10 +73,22 @@ pub enum TrackEvent {
     Lost,
 }
 
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct TrackUpdate {
     pub event: TrackEvent,
     pub solution: Option<Solution>,
+    /// Pattern-search effort spent on this frame (zero while tracking).
+    pub triads_tested: u32,
+    pub pyramids_tested: u32,
+}
+
+/// A tracking step in lent memory; the matched stars of `fit` are in
+/// `Scratch::matches`.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackFit {
+    pub event: TrackEvent,
+    pub fit: Option<Fit>,
     /// Pattern-search effort spent on this frame (zero while tracking).
     pub triads_tested: u32,
     pub pyramids_tested: u32,
@@ -145,15 +167,14 @@ impl Tracker {
     /// second opinion from a pattern search.
     fn is_suspect(
         &self,
-        solution: &Solution,
+        matches: &[StarMatch],
         detections: &[Detection],
         config: &SolverConfig,
         track: &TrackConfig,
     ) -> bool {
-        let matched = solution.matches.len() as f64;
+        let matched = matches.len() as f64;
         let brightest = detections.len().min(config.pattern_stars);
-        let bright_matched = solution
-            .matches
+        let bright_matched = matches
             .iter()
             .filter(|m| (m.detection as usize) < brightest)
             .count() as f64;
@@ -161,15 +182,15 @@ impl Tracker {
             || bright_matched < track.min_bright_fraction * brightest as f64
     }
 
-    fn follow(&mut self, prior: Quat, solution: Solution, dt: f64) -> TrackUpdate {
-        self.rate = rate_between(prior, solution.q, dt);
+    fn follow(&mut self, prior: Quat, fit: Fit, dt: f64) -> TrackFit {
+        self.rate = rate_between(prior, fit.q, dt);
         self.rate_known = true;
-        self.attitude = Some(solution.q);
+        self.attitude = Some(fit.q);
         self.misses = 0;
-        self.matches = solution.matches.len();
-        TrackUpdate {
+        self.matches = fit.matches;
+        TrackFit {
             event: TrackEvent::Tracked,
-            solution: Some(solution),
+            fit: Some(fit),
             triads_tested: 0,
             pyramids_tested: 0,
         }
@@ -177,7 +198,53 @@ impl Tracker {
 
     /// Processes the detections of the frame taken `dt` seconds after the
     /// previous one.
-    pub fn update(&mut self, detections: &[Detection], scene: &TrackScene, dt: f64) -> TrackUpdate {
+    #[cfg(feature = "alloc")]
+    pub fn update<C: Stars>(
+        &mut self,
+        detections: &[Detection],
+        scene: &TrackScene<C>,
+        dt: f64,
+    ) -> TrackUpdate {
+        let mut scratch = Scratch::growing();
+        let (_, mut work) = scratch.split();
+        match self.step(detections, scene, dt, &mut work) {
+            Ok(step) => TrackUpdate {
+                event: step.event,
+                solution: step
+                    .fit
+                    .map(|fit| Solution::new(&fit, work.solve.matches.as_slice())),
+                triads_tested: step.triads_tested,
+                pyramids_tested: step.pyramids_tested,
+            },
+            // Memory that grows is never refused.
+            Err(_) => TrackUpdate {
+                event: TrackEvent::Lost,
+                solution: None,
+                triads_tested: 0,
+                pyramids_tested: 0,
+            },
+        }
+    }
+
+    /// `update` on the detections in `scratch`, in its memory: the matched
+    /// stars of the result are in `Scratch::matches`.
+    pub fn update_in<C: Stars>(
+        &mut self,
+        scene: &TrackScene<C>,
+        dt: f64,
+        scratch: &mut Scratch,
+    ) -> Result<TrackFit, AsteropeError> {
+        let (detections, mut work) = scratch.split();
+        self.step(detections, scene, dt, &mut work)
+    }
+
+    pub(crate) fn step<C: Stars>(
+        &mut self,
+        detections: &[Detection],
+        scene: &TrackScene<C>,
+        dt: f64,
+        work: &mut Work,
+    ) -> Result<TrackFit, AsteropeError> {
         let TrackScene {
             camera,
             index,
@@ -185,22 +252,48 @@ impl Tracker {
             config,
             track,
         } = *scene;
+        work.solve.matches.clear();
         let previous = self.attitude;
         let mut suspect = None;
         if let Some(prior) = previous {
             let predicted = propagate(prior, self.rate, dt);
-            let bodies = config.vectors(camera, detections);
+            config.vectors_in(camera, detections, &mut work.frame.bodies)?;
+            let bodies = work.frame.bodies.as_slice();
             let lis = config.lis_config(camera, catalog, 0, MAX_PYRAMIDS_PER_FRAME);
             let window = track.window_px * camera.pixel_scale();
-            match solve_from_prior(&bodies, catalog, &predicted.to_matrix(), window, &lis) {
-                Some(solution) if self.is_suspect(&solution, detections, config, track) => {
-                    suspect = Some((prior, solution));
+            let fit = prior_fit(
+                bodies,
+                catalog,
+                &predicted.to_matrix(),
+                window,
+                &lis,
+                work.solve,
+            )?;
+            match fit {
+                Some(fit)
+                    if self.is_suspect(
+                        work.solve.matches.as_slice(),
+                        detections,
+                        config,
+                        track,
+                    ) =>
+                {
+                    work.frame.kept.copy_from(work.solve.matches.as_slice())?;
+                    suspect = Some((prior, fit));
                 }
-                Some(mut solution) => {
+                Some(mut fit) => {
                     if config.weighted {
-                        solution.reweigh(&bodies, catalog, &centroid_weights(detections));
+                        centroid_weights_in(detections, &mut work.frame.weights)?;
+                        reweigh(
+                            &mut fit,
+                            work.solve.matches.as_mut_slice(),
+                            bodies,
+                            catalog,
+                            work.frame.weights.as_slice(),
+                            work.fit,
+                        )?;
                     }
-                    return self.follow(prior, solution, dt);
+                    return Ok(self.follow(prior, fit, dt));
                 }
                 // With a measured rate a dropped frame is bridged by the
                 // prediction. Without one, the window was centered on a
@@ -208,35 +301,38 @@ impl Tracker {
                 None if self.rate_known && self.misses < track.max_misses => {
                     self.misses += 1;
                     self.attitude = Some(predicted);
-                    return TrackUpdate {
+                    return Ok(TrackFit {
                         event: TrackEvent::Coasting,
-                        solution: None,
+                        fit: None,
                         triads_tested: 0,
                         pyramids_tested: 0,
-                    };
+                    });
                 }
                 None => {}
             }
         }
 
-        let output = identify_detections(
+        let output = identify(
             detections,
-            camera,
-            index,
-            catalog,
-            config,
+            &Scene {
+                camera,
+                index,
+                catalog,
+                config,
+            },
             0,
             MAX_PYRAMIDS_PER_FRAME,
-        );
+            work,
+        )?;
         self.misses = 0;
-        match (&output.solution, suspect) {
-            (Some(solution), second_opinion) => {
+        match (&output.fit, suspect) {
+            (Some(fit), second_opinion) => {
                 match previous {
                     // Two consecutive solutions bracket the motion: after a
                     // search that overruled the prediction, and when two
                     // searches in a row had to stand in for tracking.
                     Some(prior) if second_opinion.is_some() || !self.rate_known => {
-                        self.rate = rate_between(prior, solution.q, dt);
+                        self.rate = rate_between(prior, fit.q, dt);
                         self.rate_known = true;
                     }
                     Some(_) => {}
@@ -245,28 +341,29 @@ impl Tracker {
                         self.rate_known = false;
                     }
                 }
-                self.attitude = Some(solution.q);
-                self.matches = solution.matches.len();
+                self.attitude = Some(fit.q);
+                self.matches = fit.matches;
             }
             // The search found nothing better, so the doubtful solution stands.
-            (None, Some((prior, solution))) => {
-                let mut update = self.follow(prior, solution, dt);
+            (None, Some((prior, fit))) => {
+                work.solve.matches.copy_from(work.frame.kept.as_slice())?;
+                let mut update = self.follow(prior, fit, dt);
                 update.triads_tested = output.triads_tested;
                 update.pyramids_tested = output.pyramids_tested;
-                return update;
+                return Ok(update);
             }
             (None, None) => self.reset(),
         }
-        TrackUpdate {
-            event: if output.solution.is_some() {
+        Ok(TrackFit {
+            event: if output.fit.is_some() {
                 TrackEvent::Acquired
             } else {
                 TrackEvent::Lost
             },
             triads_tested: output.triads_tested,
             pyramids_tested: output.pyramids_tested,
-            solution: output.solution,
-        }
+            fit: output.fit,
+        })
     }
 }
 #[cfg(test)]

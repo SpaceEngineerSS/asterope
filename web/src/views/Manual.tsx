@@ -191,7 +191,7 @@ if (fix.solved) { /* fix.q[0..3] */ }`}</pre>
           <div>
             <h4>Command line</h4>
             <pre>{`asterope solve photo.jpg
-asterope build-index hip65.astc cam.asti --fov 14 --catalog-out cam.astc
+asterope build-index --builtin hip65 cam.asti --fov 14 --catalog-out cam.astc
 asterope calibrate frames/ --fov 40 --out camera.toml
 asterope replay frames/ --camera camera.toml --out attitude.csv`}</pre>
             <p>The same solver without a browser, for scripts and ground processing.</p>

@@ -18,7 +18,7 @@ const STARS_PER_FIELD: f64 = 25.0;
 const BLEND_PIXELS: f64 = 4.0;
 
 fn catalog() -> Catalog {
-    Catalog::parse(include_bytes!("../../../data/hip65.astc")).unwrap()
+    Catalog::parse(asterope_catalog::HIP65).unwrap()
 }
 
 fn baseline() -> Scenario {

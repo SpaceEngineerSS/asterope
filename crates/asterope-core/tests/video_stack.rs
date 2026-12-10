@@ -14,7 +14,7 @@ use asterope_core::stack::{Stacked, Stacker};
 use asterope_core::track::propagate;
 use asterope_core::validation::{attitude_error, percentile, FALSE_POSITIVE_DEG};
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const DEPTH: usize = 8;
 const FRAME_PERIOD: f64 = 0.1;
 

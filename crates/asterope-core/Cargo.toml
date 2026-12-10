@@ -11,13 +11,19 @@ categories.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
-sim = []
+default = ["alloc"]
+alloc = []
+sim = ["alloc"]
+# Square roots and rounding in software instead of by the processor's own
+# instructions. The results are the same, both being exactly rounded; the
+# interpreter Miri, which does not know those instructions, needs it.
+soft-float = ["libm/force-soft-floats"]
 validation = ["sim"]
 
 [dependencies]
 libm.workspace = true
 
 [dev-dependencies]
+asterope-catalog = { path = "../asterope-catalog" }
 asterope-core = { path = ".", features = ["validation"] }
 nalgebra = "0.33"

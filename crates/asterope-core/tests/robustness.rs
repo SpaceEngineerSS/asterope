@@ -16,7 +16,7 @@ use asterope_core::sim::{
     render_sources, simulate, Imperfections, PointSource, SensorModel, StrayLight,
 };
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 
 /// A value that is usually ordinary and sometimes hostile.
 fn wild(rng: &mut Rng, lo: f64, hi: f64) -> f64 {

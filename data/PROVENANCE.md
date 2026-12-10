@@ -25,7 +25,7 @@ table at `vizier.cds.unistra.fr`. `data/raw/` is not committed.
 | File | SHA-256 |
 |---|---|
 | `data/raw/hip_vmag65.tsv` (570 078 bytes, 8 874 rows) | `C978A0234FD514545C7744398C1C7C25431909B1336CCCCC4D1B5C425C012740` |
-| `data/hip65.astc` (212 912 bytes, 8 870 stars) | `010049BE5BE4C9E39FE2E4D31A3229DCA48C25EFEE09CFF93355F33E30D5277D` |
+| `crates/asterope-catalog/data/hip65.astc` (212 912 bytes, 8 870 stars) | `010049BE5BE4C9E39FE2E4D31A3229DCA48C25EFEE09CFF93355F33E30D5277D` |
 
 Four rows lack a position and are dropped.
 
@@ -72,7 +72,7 @@ are dropped.
 ## Processing
 
 ```
-cargo run -p xtask -- build-catalog data/raw/hip_vmag65.tsv data/hip65.astc
+cargo run -p xtask -- build-catalog data/raw/hip_vmag65.tsv crates/asterope-catalog/data/hip65.astc
 cargo run -p xtask -- build-catalog data/raw/hip_vmag80.tsv data/hip80.astc 8.0
 ```
 
@@ -92,14 +92,15 @@ the catalogued proper motions (linear on the tangent plane). See
 
 ## Onboard files for the reference camera
 
-`crates/asterope-cli/data/hip65.astc` is a copy of `hip65.astc`, there so that
-the published command-line crate contains the catalog it builds in; a test
-keeps the two identical. Copy the file across after rebuilding the catalog.
+`hip65.astc` is kept once, in `crates/asterope-catalog/data`, and that crate
+is what the command-line tool, the Python package and the workbench build
+it in from. `asterope catalog --builtin hip65 --out hip65.astc` writes it to
+a file.
 
 `flight-14deg.asti` and `flight-14deg.astc` are derived from `hip65.astc` by
 
 ```
-asterope build-index data/hip65.astc data/flight-14deg.asti --fov 14 \
+asterope build-index --builtin hip65 data/flight-14deg.asti --fov 14 \
     --stars-per-field 16 --max-angle 9.85 --catalog-out data/flight-14deg.astc
 ```
 

@@ -10,7 +10,7 @@ use asterope_core::math::DEG;
 use asterope_core::rng::Rng;
 use asterope_core::sim::{simulate, SensorModel};
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 
 #[test]
 fn a_mirrored_frame_is_refused_and_its_flip_is_solved() {

@@ -14,7 +14,7 @@ use asterope_core::sim::{simulate, SensorModel};
 
 const CATALOG: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
 const INDEX: &[u8] = include_bytes!("../../../data/flight-14deg.asti");
-const SKY: &[u8] = include_bytes!("../../../data/hip65.astc");
+const SKY: &[u8] = asterope_catalog::HIP65;
 
 /// Every bit of the header, then `extra` bits anywhere, each flipped alone.
 fn flips(len: usize, header: usize, extra: usize, seed: u64) -> impl Iterator<Item = (usize, u8)> {

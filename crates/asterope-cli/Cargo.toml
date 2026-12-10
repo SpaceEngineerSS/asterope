@@ -5,8 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 readme = "README.md"
-# The test that compares the catalog copy with the repository's needs the repository.
-exclude = ["tests/catalog_copy.rs"]
+# The test of the frames that ship with the workbench needs the repository.
+exclude = ["tests/bundled_frames.rs", "tests/reference"]
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
@@ -17,6 +17,7 @@ name = "asterope"
 path = "src/main.rs"
 
 [dependencies]
+asterope-catalog.workspace = true
 asterope-core = { workspace = true, features = ["validation"] }
 asterope-io.workspace = true
 rayon = "1.10"

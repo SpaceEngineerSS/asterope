@@ -9,12 +9,18 @@
 //! Records are sorted by ascending magnitude, so any prefix is a brighter
 //! sub-catalog.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 pub use crate::bytes::crc32;
-use crate::bytes::{header_crc, header_intact, Reader};
+#[cfg(feature = "alloc")]
+use crate::bytes::header_crc;
+use crate::bytes::{header_intact, header_sealed, Reader};
+pub use crate::bytes::{Scrub, ScrubStatus};
 use crate::error::AsteropeError;
-use crate::math::{round, Vec3, ARCSEC};
+#[cfg(feature = "alloc")]
+use crate::math::round;
+use crate::math::{cos, Vec3, ARCSEC, PI};
 
 pub const MAGIC: [u8; 4] = *b"ASTC";
 pub const VERSION: u16 = 1;
@@ -94,37 +100,62 @@ impl Star {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Catalog {
-    stars: Vec<Star>,
+/// A table of stars the solver can read: the decoded [`Catalog`], or a
+/// [`CatalogView`] over the bytes of a catalog file.
+pub trait Stars {
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Magnitude of the faintest star.
+    fn mag_limit(&self) -> f64;
+
+    fn star(&self, index: usize) -> Option<Star>;
+
+    /// Identifier of a star, without working out where it stands.
+    fn hip(&self, index: usize) -> Option<u32> {
+        self.star(index).map(|s| s.hip)
+    }
+
+    /// Calls `visit` with every star no fainter than `faintest` that lies
+    /// within `reach` radians of `axis`, in catalog order. Stars farther
+    /// out may be passed as well; the visitor makes the exact test.
+    fn gather<F>(
+        &self,
+        axis: Vec3,
+        reach: f64,
+        faintest: f64,
+        visit: F,
+    ) -> Result<(), AsteropeError>
+    where
+        F: FnMut(u32, &Star) -> Result<(), AsteropeError>;
+}
+
+/// The parts of a catalog header the readers need.
+struct Header<'a> {
+    count: usize,
     epoch_year: f64,
     mag_limit: f64,
+    checksum: u32,
+    payload: &'a [u8],
 }
 
-fn quantize_i16(value: f64) -> i16 {
-    let rounded = round(value);
-    if rounded >= f64::from(i16::MAX) {
-        i16::MAX
-    } else if rounded <= f64::from(i16::MIN + 1) {
-        i16::MIN + 1
-    } else {
-        rounded as i16
-    }
+/// How much of a catalog file is checked when it is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// The header only.
+    Header,
+    /// Header and records against their checks; a header without a check,
+    /// as files written before it existed have it, is accepted.
+    Lenient,
+    /// As above, and a header without a check is refused.
+    Strict,
 }
 
-impl Catalog {
-    /// Builds a catalog from stars, sorting them by ascending magnitude.
-    pub fn from_stars(mut stars: Vec<Star>, epoch_year: f64) -> Catalog {
-        stars.sort_by(|a, b| a.mag.total_cmp(&b.mag).then(a.hip.cmp(&b.hip)));
-        let mag_limit = stars.last().map_or(0.0, |s| s.mag);
-        Catalog {
-            stars,
-            epoch_year,
-            mag_limit,
-        }
-    }
-
-    pub fn parse(bytes: &[u8]) -> Result<Catalog, AsteropeError> {
+impl<'a> Header<'a> {
+    fn parse(bytes: &'a [u8], check: Check) -> Result<Header<'a>, AsteropeError> {
         let mut header = Reader::new(bytes, AsteropeError::CatalogTruncated);
         if header.take::<4>()? != MAGIC {
             return Err(AsteropeError::CatalogBadMagic);
@@ -139,7 +170,11 @@ impl Catalog {
         let mag_limit = f64::from(header.f32()?);
         let checksum = header.u32()?;
         header.take::<8>()?;
-        if !header_intact(bytes, HEADER_LEN, HEADER_CHECK) {
+        let intact = match check {
+            Check::Header | Check::Lenient => header_intact(bytes, HEADER_LEN, HEADER_CHECK),
+            Check::Strict => header_sealed(bytes, HEADER_LEN, HEADER_CHECK),
+        };
+        if !intact {
             return Err(AsteropeError::CatalogChecksumMismatch);
         }
 
@@ -150,38 +185,437 @@ impl Catalog {
             .bytes
             .get(..payload_len)
             .ok_or(AsteropeError::CatalogTruncated)?;
-        if crc32(payload) != checksum {
+        if check != Check::Header && crc32(payload) != checksum {
             return Err(AsteropeError::CatalogChecksumMismatch);
         }
+        Ok(Header {
+            count,
+            epoch_year,
+            mag_limit,
+            checksum,
+            payload,
+        })
+    }
+}
 
-        let mut records = Reader::new(payload, AsteropeError::CatalogTruncated);
-        let mut stars = Vec::with_capacity(count);
-        for _ in 0..count {
-            let hip = records.u32()?;
-            let x = f64::from(records.f32()?);
-            let y = f64::from(records.f32()?);
-            let z = f64::from(records.f32()?);
-            let pm_ra = f64::from(records.i16()?) * PM_UNIT_MAS;
-            let pm_dec = f64::from(records.i16()?) * PM_UNIT_MAS;
-            let mag = f64::from(records.i16()?) / 1000.0;
-            let b_v_raw = records.i16()?;
-            let dir = Vec3::new(x, y, z)
-                .normalized()
-                .ok_or(AsteropeError::CatalogTruncated)?;
-            stars.push(Star {
-                hip,
-                dir,
-                pm_ra,
-                pm_dec,
-                mag,
-                b_v: (b_v_raw != B_V_MISSING).then(|| f64::from(b_v_raw) / 1000.0),
-            });
+/// A star as its record gives it: the direction not yet normalized.
+struct Record {
+    hip: u32,
+    raw: Vec3,
+    pm_ra: f64,
+    pm_dec: f64,
+    mag: f64,
+    b_v: Option<f64>,
+}
+
+impl Record {
+    fn decode(record: &[u8; RECORD_LEN]) -> Record {
+        let [h0, h1, h2, h3, x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, a0, a1, d0, d1, m0, m1, c0, c1] =
+            *record;
+        let b_v_raw = i16::from_le_bytes([c0, c1]);
+        Record {
+            hip: u32::from_le_bytes([h0, h1, h2, h3]),
+            raw: Vec3::new(
+                f64::from(f32::from_le_bytes([x0, x1, x2, x3])),
+                f64::from(f32::from_le_bytes([y0, y1, y2, y3])),
+                f64::from(f32::from_le_bytes([z0, z1, z2, z3])),
+            ),
+            pm_ra: f64::from(i16::from_le_bytes([a0, a1])) * PM_UNIT_MAS,
+            pm_dec: f64::from(i16::from_le_bytes([d0, d1])) * PM_UNIT_MAS,
+            mag: f64::from(i16::from_le_bytes([m0, m1])) / 1000.0,
+            b_v: (b_v_raw != B_V_MISSING).then(|| f64::from(b_v_raw) / 1000.0),
         }
-        Ok(Catalog {
+    }
+
+    /// The largest stored magnitude that is `<= faintest` once read, or
+    /// `None` when no record can be.
+    fn faintest_raw(faintest: f64) -> Option<i16> {
+        let holds = |raw: i16| f64::from(raw) / 1000.0 <= faintest;
+        if !holds(i16::MIN) {
+            return None;
+        }
+        let (mut low, mut high) = (i16::MIN, i16::MAX);
+        while low < high {
+            let middle = ((i32::from(low) + i32::from(high) + 1) >> 1) as i16;
+            if holds(middle) {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        Some(low)
+    }
+
+    fn mag(record: &[u8; RECORD_LEN]) -> f64 {
+        let [.., m0, m1, _, _] = *record;
+        f64::from(i16::from_le_bytes([m0, m1])) / 1000.0
+    }
+
+    fn star(&self) -> Option<Star> {
+        Some(Star {
+            hip: self.hip,
+            dir: self.raw.normalized()?,
+            pm_ra: self.pm_ra,
+            pm_dec: self.pm_dec,
+            mag: self.mag,
+            b_v: self.b_v,
+        })
+    }
+}
+
+/// Largest proper motion a record can hold, radians per year.
+const PM_BOUND: f64 = 1.5 * 32_768.0 * PM_UNIT_MAS * ARCSEC / 1000.0;
+/// How far the single-precision test of a stored direction may be off
+/// from the exact one, as a cosine, generously: the stored components are
+/// rounded, and so are the axis and the three products.
+const COARSE_SLACK: f64 = 4e-6;
+
+/// A catalog read in place: the bytes of a `.astc` file stay where they
+/// are, in read-only storage if need be, and a star is worked out when it
+/// is asked for. Nothing is copied and nothing is allocated.
+///
+/// The stars are those [`Catalog::parse`] gives, bit for bit; after
+/// [`CatalogView::at_epoch`] those of [`Catalog::at_epoch`], and after one
+/// [`CatalogView::aberrate`] those of one [`Catalog::aberrate`].
+#[derive(Clone, Copy, Debug)]
+pub struct CatalogView<'a> {
+    records: &'a [[u8; RECORD_LEN]],
+    /// The whole file, for looking it over again.
+    bytes: &'a [u8],
+    payload: &'a [u8],
+    checksum: u32,
+    check: Check,
+    epoch_year: f64,
+    mag_limit: f64,
+    /// Years of proper motion applied on reading.
+    years: Option<f64>,
+    /// Observer velocity over the speed of light applied on reading.
+    beta: Option<Vec3>,
+}
+
+impl<'a> CatalogView<'a> {
+    /// Checks the file like [`Catalog::parse`] does and reads it in place.
+    pub fn parse(bytes: &'a [u8]) -> Result<CatalogView<'a>, AsteropeError> {
+        CatalogView::open(bytes, Check::Lenient)
+    }
+
+    /// Like [`CatalogView::parse`], and refuses a file whose header carries
+    /// no check of its own.
+    pub fn parse_strict(bytes: &'a [u8]) -> Result<CatalogView<'a>, AsteropeError> {
+        CatalogView::open(bytes, Check::Strict)
+    }
+
+    /// Like [`CatalogView::parse`] but skips the checksum pass over the
+    /// records, for storage whose integrity is checked elsewhere.
+    pub fn parse_unverified(bytes: &'a [u8]) -> Result<CatalogView<'a>, AsteropeError> {
+        CatalogView::open(bytes, Check::Header)
+    }
+
+    fn open(bytes: &'a [u8], check: Check) -> Result<CatalogView<'a>, AsteropeError> {
+        let header = Header::parse(bytes, check)?;
+        let (records, _) = header.payload.as_chunks::<RECORD_LEN>();
+        if records.len() != header.count {
+            return Err(AsteropeError::CatalogTruncated);
+        }
+        if records
+            .iter()
+            .any(|r| Record::decode(r).raw.normalized().is_none())
+        {
+            return Err(AsteropeError::CatalogTruncated);
+        }
+        Ok(CatalogView {
+            records,
+            bytes,
+            payload: header.payload,
+            checksum: header.checksum,
+            check,
+            epoch_year: header.epoch_year,
+            mag_limit: header.mag_limit,
+            years: None,
+            beta: None,
+        })
+    }
+
+    pub fn epoch_year(&self) -> f64 {
+        self.epoch_year + self.years.unwrap_or(0.0)
+    }
+
+    /// The same stars with proper motion applied up to `epoch_year`.
+    pub fn at_epoch(&self, epoch_year: f64) -> CatalogView<'a> {
+        CatalogView {
+            years: Some(epoch_year - self.epoch_year),
+            ..*self
+        }
+    }
+
+    /// Shows every star where an observer with velocity `beta = v / c`
+    /// sees it (see `ephem`). Each call replaces the velocity given before.
+    pub fn aberrate(&mut self, beta: Vec3) {
+        self.beta = Some(beta);
+    }
+
+    /// Number of leading stars with magnitude `<= mag`.
+    pub fn count_brighter_than(&self, mag: f64) -> usize {
+        self.records.partition_point(|r| Record::mag(r) <= mag)
+    }
+
+    fn resolve(&self, record: &Record) -> Option<Star> {
+        let mut star = record.star()?;
+        if let Some(years) = self.years {
+            star = star.propagated(years);
+        }
+        if let Some(beta) = self.beta {
+            star.dir = crate::ephem::aberrate(star.dir, beta);
+        }
+        Some(star)
+    }
+
+    /// Reads the header and every record again and compares with the
+    /// file's checks: `Err` when a bit has changed since the catalog was
+    /// opened.
+    pub fn scrub(&self) -> Result<(), AsteropeError> {
+        let check = match self.check {
+            Check::Strict => Check::Strict,
+            Check::Header | Check::Lenient => Check::Lenient,
+        };
+        Header::parse(self.bytes, check).map(|_| ())
+    }
+
+    /// The same check a piece at a time: reads up to `budget` bytes and
+    /// says whether the pass is finished.
+    pub fn scrub_step(&self, state: &mut Scrub, budget: usize) -> ScrubStatus {
+        match state.step(self.payload, self.checksum, budget) {
+            ScrubStatus::Clean if Header::parse(self.bytes, Check::Header).is_err() => {
+                ScrubStatus::Corrupt
+            }
+            status => status,
+        }
+    }
+}
+
+impl Stars for CatalogView<'_> {
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    fn mag_limit(&self) -> f64 {
+        self.mag_limit
+    }
+
+    fn star(&self, index: usize) -> Option<Star> {
+        self.resolve(&Record::decode(self.records.get(index)?))
+    }
+
+    fn hip(&self, index: usize) -> Option<u32> {
+        let [h0, h1, h2, h3, ..] = *self.records.get(index)?;
+        Some(u32::from_le_bytes([h0, h1, h2, h3]))
+    }
+
+    fn gather<F>(
+        &self,
+        axis: Vec3,
+        reach: f64,
+        faintest: f64,
+        mut visit: F,
+    ) -> Result<(), AsteropeError>
+    where
+        F: FnMut(u32, &Star) -> Result<(), AsteropeError>,
+    {
+        // Every record is looked at with three single-precision products
+        // and a whole-number comparison. A star is worked out in full, with
+        // its square root, only when its stored direction is near enough
+        // that proper motion and aberration could bring it into reach.
+        let moved = PM_BOUND * self.years.map_or(0.0, f64::abs)
+            + 1.01 * self.beta.map_or(0.0, |beta| beta.norm());
+        let coarse = (cos((reach + moved).min(PI)) - COARSE_SLACK) as f32;
+        let (ax, ay, az) = (axis.x as f32, axis.y as f32, axis.z as f32);
+        let Some(faintest) = Record::faintest_raw(faintest) else {
+            return Ok(());
+        };
+        for (index, bytes) in self.records.iter().enumerate() {
+            let [_, _, _, _, x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, _, _, _, _, m0, m1, _, _] =
+                *bytes;
+            if i16::from_le_bytes([m0, m1]) > faintest {
+                break;
+            }
+            let alignment = f32::from_le_bytes([x0, x1, x2, x3]) * ax
+                + f32::from_le_bytes([y0, y1, y2, y3]) * ay
+                + f32::from_le_bytes([z0, z1, z2, z3]) * az;
+            if alignment < coarse {
+                continue;
+            }
+            if let Some(star) = self.resolve(&Record::decode(bytes)) {
+                visit(index as u32, &star)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The catalog of a tracker: read in place, or decoded into memory.
+#[derive(Clone, Debug)]
+pub enum CatalogStore<'a> {
+    InPlace(CatalogView<'a>),
+    #[cfg(feature = "alloc")]
+    Decoded(Catalog),
+}
+
+impl Stars for CatalogStore<'_> {
+    fn len(&self) -> usize {
+        match self {
+            CatalogStore::InPlace(view) => view.len(),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => catalog.len(),
+        }
+    }
+
+    fn mag_limit(&self) -> f64 {
+        match self {
+            CatalogStore::InPlace(view) => view.mag_limit(),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => catalog.mag_limit(),
+        }
+    }
+
+    fn star(&self, index: usize) -> Option<Star> {
+        match self {
+            CatalogStore::InPlace(view) => view.star(index),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => catalog.star(index),
+        }
+    }
+
+    fn hip(&self, index: usize) -> Option<u32> {
+        match self {
+            CatalogStore::InPlace(view) => view.hip(index),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => catalog.hip(index),
+        }
+    }
+
+    fn gather<F>(
+        &self,
+        axis: Vec3,
+        reach: f64,
+        faintest: f64,
+        visit: F,
+    ) -> Result<(), AsteropeError>
+    where
+        F: FnMut(u32, &Star) -> Result<(), AsteropeError>,
+    {
+        match self {
+            CatalogStore::InPlace(view) => view.gather(axis, reach, faintest, visit),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => catalog.gather(axis, reach, faintest, visit),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    stars: Vec<Star>,
+    epoch_year: f64,
+    mag_limit: f64,
+}
+
+#[cfg(feature = "alloc")]
+impl Stars for Catalog {
+    fn len(&self) -> usize {
+        self.stars.len()
+    }
+
+    fn mag_limit(&self) -> f64 {
+        self.mag_limit
+    }
+
+    fn star(&self, index: usize) -> Option<Star> {
+        self.stars.get(index).copied()
+    }
+
+    fn gather<F>(
+        &self,
+        _axis: Vec3,
+        _reach: f64,
+        faintest: f64,
+        mut visit: F,
+    ) -> Result<(), AsteropeError>
+    where
+        F: FnMut(u32, &Star) -> Result<(), AsteropeError>,
+    {
+        for (index, star) in self.stars.iter().enumerate() {
+            if !(star.mag <= faintest) {
+                break;
+            }
+            visit(index as u32, star)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn quantize_i16(value: f64) -> i16 {
+    let rounded = round(value);
+    if rounded >= f64::from(i16::MAX) {
+        i16::MAX
+    } else if rounded <= f64::from(i16::MIN + 1) {
+        i16::MIN + 1
+    } else {
+        rounded as i16
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl Catalog {
+    /// Builds a catalog from stars, sorting them by ascending magnitude.
+    pub fn from_stars(mut stars: Vec<Star>, epoch_year: f64) -> Catalog {
+        stars.sort_by(|a, b| a.mag.total_cmp(&b.mag).then(a.hip.cmp(&b.hip)));
+        let mag_limit = stars.last().map_or(0.0, |s| s.mag);
+        Catalog {
             stars,
             epoch_year,
             mag_limit,
+        }
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Catalog, AsteropeError> {
+        let header = Header::parse(bytes, Check::Lenient)?;
+        let (records, _) = header.payload.as_chunks::<RECORD_LEN>();
+        let mut stars = Vec::with_capacity(header.count);
+        for record in records {
+            stars.push(
+                Record::decode(record)
+                    .star()
+                    .ok_or(AsteropeError::CatalogTruncated)?,
+            );
+        }
+        Ok(Catalog {
+            stars,
+            epoch_year: header.epoch_year,
+            mag_limit: header.mag_limit,
         })
+    }
+
+    /// A check over every decoded star, to compare with a later one: a
+    /// difference means memory has changed in between.
+    pub fn seal(&self) -> u32 {
+        let mut crc = Scrub::new();
+        for star in &self.stars {
+            let color = star.b_v.unwrap_or(f64::NAN);
+            for value in [
+                star.dir.x,
+                star.dir.y,
+                star.dir.z,
+                star.mag,
+                star.pm_ra,
+                star.pm_dec,
+                color,
+            ] {
+                crc.fold(&value.to_bits().to_le_bytes());
+            }
+            crc.fold(&star.hip.to_le_bytes());
+        }
+        crc.value()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -362,6 +796,90 @@ mod tests {
             Catalog::parse(&version).unwrap_err(),
             AsteropeError::CatalogUnsupportedVersion
         );
+    }
+
+    #[test]
+    fn a_view_gives_the_stars_of_the_decoded_catalog() {
+        let bytes = sample().encode();
+        let decoded = Catalog::parse(&bytes).unwrap();
+        let view = CatalogView::parse_strict(&bytes).unwrap();
+        assert_eq!(Stars::len(&view), 2);
+        assert_eq!(view.count_brighter_than(0.0), 1);
+        for (index, star) in decoded.stars().iter().enumerate() {
+            assert_eq!(view.star(index), Some(*star));
+            assert_eq!(view.hip(index), Some(star.hip));
+        }
+        assert_eq!(view.star(2), None);
+
+        let beta = Vec3::new(1e-4, -2e-5, 3e-5);
+        let mut moved = view.at_epoch(2050.0);
+        moved.aberrate(beta);
+        let mut expected = decoded.at_epoch(2050.0);
+        expected.aberrate(beta);
+        for (index, star) in expected.stars().iter().enumerate() {
+            assert_eq!(moved.star(index), Some(*star));
+        }
+
+        // Every star within reach is passed on, and none fainter than asked.
+        let axis = decoded.stars()[1].dir;
+        let mut seen = alloc::vec::Vec::new();
+        view.gather(axis, 0.01, 10.0, |index, star| {
+            seen.push((index, star.hip));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [(1, 57939)]);
+        seen.clear();
+        view.gather(axis, 3.2, 0.0, |index, star| {
+            seen.push((index, star.hip));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [(0, 32349)]);
+    }
+
+    #[test]
+    fn a_view_looks_its_bytes_over_and_refuses_what_changed() {
+        let bytes = sample().encode();
+        let view = CatalogView::parse(&bytes).unwrap();
+        assert_eq!(view.scrub(), Ok(()));
+        let mut state = Scrub::new();
+        assert_eq!(view.scrub_step(&mut state, 10), ScrubStatus::Pending);
+        assert_eq!(view.scrub_step(&mut state, 1000), ScrubStatus::Clean);
+
+        let mut changed = bytes.clone();
+        changed[HEADER_LEN + 30] ^= 4;
+        assert_eq!(
+            CatalogView::parse(&changed).unwrap_err(),
+            AsteropeError::CatalogChecksumMismatch
+        );
+        let late = CatalogView::parse_unverified(&changed).unwrap();
+        assert_eq!(late.scrub(), Err(AsteropeError::CatalogChecksumMismatch));
+        assert_eq!(late.scrub_step(&mut state, 1000), ScrubStatus::Corrupt);
+
+        // A header without a check of its own: read, but not strictly.
+        let mut unchecked = bytes;
+        unchecked[HEADER_CHECK..HEADER_CHECK + 4].fill(0);
+        assert!(CatalogView::parse(&unchecked).is_ok());
+        assert_eq!(
+            CatalogView::parse_strict(&unchecked).unwrap_err(),
+            AsteropeError::CatalogChecksumMismatch
+        );
+    }
+
+    #[test]
+    fn stored_magnitudes_are_compared_as_they_would_be_read() {
+        for faintest in [-40.0, -1.4405, 0.0, 6.4995, 6.5, 32.767, 40.0, f64::NAN] {
+            let limit = Record::faintest_raw(faintest);
+            for raw in [i16::MIN, -1441, -1440, 0, 6499, 6500, 6501, i16::MAX] {
+                let read = f64::from(raw) / 1000.0 <= faintest;
+                assert_eq!(
+                    limit.is_some_and(|limit| raw <= limit),
+                    read,
+                    "{raw} {faintest}"
+                );
+            }
+        }
     }
 
     #[test]

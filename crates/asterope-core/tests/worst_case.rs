@@ -83,7 +83,7 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, Cost) {
 
 const CATALOG: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
 const INDEX: &[u8] = include_bytes!("../../../data/flight-14deg.asti");
-const SKY: &[u8] = include_bytes!("../../../data/hip65.astc");
+const SKY: &[u8] = asterope_catalog::HIP65;
 const SIDE: u32 = 1024;
 /// A limit on runs that an integrator short of memory might set.
 const LIMITED_RUNS: usize = 8192;

@@ -15,7 +15,7 @@ use asterope_core::sim::{simulate, Gyro, Imperfections, SensorModel};
 use asterope_core::track::{rotation_increment, TrackEvent};
 use asterope_core::validation::attitude_error;
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const GYRO_STEP: f64 = 0.02;
 const GYRO_STEPS_PER_FRAME: usize = 10;
 const FRAMES: usize = 300;

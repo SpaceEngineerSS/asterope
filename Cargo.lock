@@ -18,9 +18,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "asterope-catalog"
+version = "0.2.0"
+
+[[package]]
 name = "asterope-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "asterope-catalog",
  "asterope-core",
  "asterope-io",
  "image",
@@ -29,8 +34,9 @@ dependencies = [
 
 [[package]]
 name = "asterope-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "asterope-catalog",
  "asterope-core",
  "libm",
  "nalgebra",
@@ -38,19 +44,21 @@ dependencies = [
 
 [[package]]
 name = "asterope-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "asterope-catalog",
  "asterope-core",
 ]
 
 [[package]]
 name = "asterope-io"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "asterope-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "asterope-catalog",
  "asterope-core",
  "numpy",
  "pyo3",
@@ -58,8 +66,9 @@ dependencies = [
 
 [[package]]
 name = "asterope-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "asterope-catalog",
  "asterope-core",
  "asterope-io",
  "wasm-bindgen",
@@ -623,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "asterope-core",
 ]

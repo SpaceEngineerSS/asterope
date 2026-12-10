@@ -15,7 +15,7 @@ use asterope_core::sim::{simulate, SensorModel};
 use asterope_core::solar::{planets_as_stars, PLANET_ID_BASE};
 use asterope_core::validation::{attitude_error, percentile};
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const TRIALS: u64 = 400;
 
 #[derive(Default)]

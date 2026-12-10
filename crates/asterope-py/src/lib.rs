@@ -22,7 +22,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 /// The Hipparcos stars to V 6.5, built into the module.
-static CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+static CATALOG: &[u8] = asterope_catalog::HIP65;
 
 fn invalid(error: AsteropeError) -> PyErr {
     PyValueError::new_err(format!("{error:?}"))

@@ -1,0 +1,11 @@
+[package]
+name = "asterope-catalog"
+description = "The star catalog built into Asterope: 8 870 Hipparcos stars to V 6.5 as an .astc file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true

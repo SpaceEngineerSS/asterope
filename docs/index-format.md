@@ -28,7 +28,7 @@ bytes need no particular alignment and the same file works on any target.
 | 56 | `f64` | blend radius, radians |
 | 64 | `u32` | number of brightest catalog stars considered |
 | 68 | `u32` | pair limit the index was built with |
-| 72 | `u32` | CRC-32 of the 80 header bytes with this field taken as zero; zero in files written before it existed, which are accepted |
+| 72 | `u32` | CRC-32 of the 80 header bytes with this field taken as zero; zero in files written before it existed, which `PairIndex::from_bytes` accepts and `from_bytes_strict` refuses |
 | 76 | 4 bytes | reserved, zero |
 
 ## Star records (`S` x 40 bytes)
@@ -87,7 +87,7 @@ valid catalog with the same star positions.
 ## Building
 
 ```
-asterope build-index data/hip65.astc camera.asti \
+asterope build-index --builtin hip65 camera.asti \
     --fov 14 --width 1024 --height 1024 --stars-per-field 16 --max-angle 9.85 \
     --catalog-out camera.astc
 ```

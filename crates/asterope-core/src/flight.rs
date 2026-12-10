@@ -19,19 +19,29 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Without an allocator the same tracker reads both files in place and
+//! works in memory the caller lends it:
+//! [`StarTracker::in_place`] and [`StarTracker::update_in`].
 
 use crate::camera::Camera;
+#[cfg(feature = "alloc")]
 use crate::catalog::Catalog;
-use crate::detect::{detect, Frame};
+use crate::catalog::{CatalogStore, CatalogView, Scrub, ScrubStatus, Stars};
+use crate::detect::{detect_in, Frame};
 use crate::error::AsteropeError;
 use crate::filter::{AttitudeFilter, GyroNoise, Innovation};
 use crate::index::PairIndex;
+use crate::lis::Fit;
+#[cfg(feature = "alloc")]
 use crate::lis::Solution;
 use crate::math::{Mat3, Quat, Vec3, ARCSEC};
-use crate::pipeline::{identify_detections, RollingShutter, SolverConfig, MAX_PYRAMIDS_PER_FRAME};
+use crate::pipeline::{identify, RollingShutter, Scene, SolverConfig, MAX_PYRAMIDS_PER_FRAME};
+use crate::scratch::{Limits, Scratch, ScratchLayout};
 use crate::track::{TrackConfig, TrackEvent, TrackScene, Tracker};
 
 /// Result of one frame.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct Fix {
     pub event: TrackEvent,
@@ -42,10 +52,31 @@ pub struct Fix {
     pub body_rate: Vec3,
 }
 
+#[cfg(feature = "alloc")]
 impl Fix {
     /// Attitude quaternion, ICRS to sensor, scalar last; `None` without a solution.
     pub fn attitude(&self) -> Option<Quat> {
         self.solution.as_ref().map(|s| s.q)
+    }
+}
+
+/// Result of one frame solved in lent memory. The matched stars of `fit`
+/// and the detections stay in the scratch (`Scratch::matches`,
+/// `Scratch::detections`).
+#[derive(Clone, Copy, Debug)]
+pub struct FlightFix {
+    pub event: TrackEvent,
+    pub fit: Option<Fit>,
+    /// Star-like blobs found in the frame.
+    pub detections: usize,
+    /// Estimated body rate about the sensor axes, radians per second.
+    pub body_rate: Vec3,
+}
+
+impl FlightFix {
+    /// Attitude quaternion, ICRS to sensor, scalar last; `None` without a solution.
+    pub fn attitude(&self) -> Option<Quat> {
+        self.fit.map(|fit| fit.q)
     }
 }
 
@@ -78,10 +109,27 @@ impl GyroAiding {
 }
 
 /// Result of one frame with a gyro alongside.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct AidedFix {
     /// What the camera found in this frame.
     pub fix: Fix,
+    /// Filtered attitude at the frame, ICRS to sensor; `None` until the
+    /// first star fix.
+    pub attitude: Option<Quat>,
+    /// One-sigma uncertainty of `attitude` about the sensor axes, radians.
+    pub sigma: Vec3,
+    /// Estimated gyro bias, rad/s.
+    pub gyro_bias: Vec3,
+    /// How this frame's star fix sat against the gyro's prediction.
+    pub innovation: Option<Innovation>,
+}
+
+/// Result of one frame with a gyro alongside, solved in lent memory.
+#[derive(Clone, Copy, Debug)]
+pub struct AidedFlightFix {
+    /// What the camera found in this frame.
+    pub fix: FlightFix,
     /// Filtered attitude at the frame, ICRS to sensor; `None` until the
     /// first star fix.
     pub attitude: Option<Quat>,
@@ -112,13 +160,23 @@ const MAX_AIDED_WINDOW_PX: f64 = 40.0;
 /// Bias of an uncalibrated gyro, rad/s: 0.1 degrees per second.
 const INITIAL_BIAS_SIGMA: f64 = 1.745e-3;
 
+/// Progress of a check of the tracker's stored tables that is carried out
+/// a piece at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableScrub {
+    index: Scrub,
+    catalog: Scrub,
+    index_done: bool,
+}
+
 /// Camera, catalog, pair index, settings and tracking state.
 ///
-/// The index is borrowed, so it can stay in read-only storage; the catalog
-/// is decoded into memory once.
+/// The index is borrowed, so it can stay in read-only storage. The catalog
+/// is decoded into memory once, or with [`StarTracker::in_place`] read
+/// where it is as well.
 pub struct StarTracker<'a> {
     camera: Camera,
-    catalog: Catalog,
+    catalog: CatalogStore<'a>,
     index: PairIndex<'a>,
     solver: SolverConfig,
     track: TrackConfig,
@@ -126,22 +184,34 @@ pub struct StarTracker<'a> {
     /// Observer velocity over the speed of light already applied to the catalog.
     beta: Vec3,
     aided: Option<Aided>,
+    /// Check over a decoded catalog, taken whenever the tracker changed it.
+    #[cfg(feature = "alloc")]
+    seal: u32,
 }
 
 impl<'a> StarTracker<'a> {
     /// Fails with `IndexCatalogMismatch` when the index was not built from
     /// this catalog or from a deeper version of it.
+    #[cfg(feature = "alloc")]
     pub fn new(
         camera: Camera,
         catalog: Catalog,
         index: PairIndex<'a>,
     ) -> Result<StarTracker<'a>, AsteropeError> {
-        let bound = index.stars().all(|star| {
-            catalog
-                .stars()
-                .get(star.catalog_index as usize)
-                .is_some_and(|s| s.hip == star.hip)
-        });
+        let seal = catalog.seal();
+        let mut tracker = StarTracker::bound(camera, CatalogStore::Decoded(catalog), index)?;
+        tracker.seal = seal;
+        Ok(tracker)
+    }
+
+    fn bound(
+        camera: Camera,
+        catalog: CatalogStore<'a>,
+        index: PairIndex<'a>,
+    ) -> Result<StarTracker<'a>, AsteropeError> {
+        let bound = index
+            .stars()
+            .all(|star| catalog.hip(star.catalog_index as usize) == Some(star.hip));
         if !bound || index.star_count() == 0 {
             return Err(AsteropeError::IndexCatalogMismatch);
         }
@@ -154,11 +224,14 @@ impl<'a> StarTracker<'a> {
             tracker: Tracker::new(),
             beta: Vec3::ZERO,
             aided: None,
+            #[cfg(feature = "alloc")]
+            seal: 0,
         })
     }
 
     /// Builds a tracker from a `.astc` catalog and a `.asti` index. The index
     /// bytes are verified against their checksum and then used in place.
+    #[cfg(feature = "alloc")]
     pub fn from_bytes(
         camera: Camera,
         catalog: &[u8],
@@ -171,11 +244,48 @@ impl<'a> StarTracker<'a> {
         )
     }
 
+    /// Builds a tracker that reads both the `.astc` catalog and the `.asti`
+    /// index where they are. Both are verified against their checksums,
+    /// and files whose headers carry no check of their own are refused.
+    /// Nothing is allocated, here or later: frames are solved with
+    /// [`StarTracker::update_in`] in memory the caller lends, and the
+    /// settings start as [`SolverConfig::flight`].
+    pub fn in_place(
+        camera: Camera,
+        catalog: &'a [u8],
+        index: &'a [u8],
+    ) -> Result<StarTracker<'a>, AsteropeError> {
+        let mut tracker = StarTracker::bound(
+            camera,
+            CatalogStore::InPlace(CatalogView::parse_strict(catalog)?),
+            PairIndex::from_bytes_strict(index)?,
+        )?;
+        tracker.solver = SolverConfig::flight(&camera);
+        Ok(tracker)
+    }
+
     pub fn camera(&self) -> &Camera {
         &self.camera
     }
 
-    pub fn catalog(&self) -> &Catalog {
+    /// Replaces the camera by another description of the same detector, as
+    /// a calibration gives: focal lengths, principal point, distortion.
+    /// Fails with `InvalidCamera` when the frame size differs or a value is
+    /// not usable.
+    pub fn set_camera(&mut self, camera: Camera) -> Result<(), AsteropeError> {
+        let usable = [camera.fx, camera.fy, camera.cx, camera.cy]
+            .iter()
+            .all(|value| value.is_finite())
+            && camera.fx > 0.0
+            && camera.fy > 0.0;
+        if !usable || camera.width != self.camera.width || camera.height != self.camera.height {
+            return Err(AsteropeError::InvalidCamera);
+        }
+        self.camera = camera;
+        Ok(())
+    }
+
+    pub fn catalog(&self) -> &CatalogStore<'a> {
         &self.catalog
     }
 
@@ -195,6 +305,33 @@ impl<'a> StarTracker<'a> {
         self.track = track;
     }
 
+    /// What bounds the working memory of this tracker with its present
+    /// settings: every star of the catalog may be looked at around a
+    /// candidate attitude, and a leg may bring up as many pairs as lie
+    /// within one tolerance of any angle in the index.
+    pub fn limits(&self) -> Limits {
+        let tolerance = self.solver.tolerance_px * self.camera.pixel_scale();
+        Limits {
+            index_stars: self.index.star_count(),
+            field_stars: self.catalog.len(),
+            // A leg is looked up one tolerance either way; the hair more
+            // covers the rounding of the two ends of that span.
+            links: 2 * self.index.most_pairs_within(2.0 * tolerance + 1e-12),
+            rejected: 64,
+        }
+    }
+
+    /// The memory [`StarTracker::update_in`] needs with the present
+    /// settings and `limits`.
+    pub fn scratch_layout(&self, limits: &Limits) -> ScratchLayout {
+        ScratchLayout::new(
+            self.camera.width,
+            self.camera.height,
+            &self.solver.detect,
+            limits,
+        )
+    }
+
     /// Corrects for stellar aberration at the observer's velocity relative
     /// to the solar-system barycenter, km/s in the ICRS axes: the Earth's
     /// velocity (`ephem::earth_velocity_km_s`) plus the orbital velocity.
@@ -204,8 +341,76 @@ impl<'a> StarTracker<'a> {
     /// arcseconds around every orbit.
     pub fn set_velocity(&mut self, velocity_km_s: Vec3) {
         let beta = crate::ephem::beta(velocity_km_s);
-        self.catalog.aberrate(beta - self.beta);
+        match &mut self.catalog {
+            CatalogStore::InPlace(view) => view.aberrate(beta),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => {
+                catalog.aberrate(beta - self.beta);
+                self.seal = catalog.seal();
+            }
+        }
         self.beta = beta;
+    }
+
+    /// Looks over the stored index and catalog for bits that have changed
+    /// since the tracker was built, as radiation changes them: the index
+    /// and a catalog read in place against the checks in their files, a
+    /// decoded catalog against the check taken when it was last written.
+    /// The error says which table no longer agrees.
+    pub fn scrub(&self) -> Result<(), AsteropeError> {
+        self.index.scrub()?;
+        match &self.catalog {
+            CatalogStore::InPlace(view) => view.scrub(),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => {
+                if catalog.seal() == self.seal {
+                    Ok(())
+                } else {
+                    Err(AsteropeError::CatalogChecksumMismatch)
+                }
+            }
+        }
+    }
+
+    /// [`StarTracker::scrub`] a piece at a time, to fit between frames:
+    /// reads up to `budget` bytes and returns `None` while the pass is
+    /// unfinished, then its outcome, after which the next call starts a new
+    /// pass. A decoded catalog is checked whole in the last step.
+    pub fn scrub_step(
+        &self,
+        state: &mut TableScrub,
+        budget: usize,
+    ) -> Option<Result<(), AsteropeError>> {
+        if !state.index_done {
+            match self.index.scrub_step(&mut state.index, budget) {
+                ScrubStatus::Pending => return None,
+                ScrubStatus::Corrupt => {
+                    *state = TableScrub::default();
+                    return Some(Err(AsteropeError::IndexChecksumMismatch));
+                }
+                ScrubStatus::Clean => {
+                    state.index_done = true;
+                    return None;
+                }
+            }
+        }
+        let outcome = match &self.catalog {
+            CatalogStore::InPlace(view) => match view.scrub_step(&mut state.catalog, budget) {
+                ScrubStatus::Pending => return None,
+                ScrubStatus::Corrupt => Err(AsteropeError::CatalogChecksumMismatch),
+                ScrubStatus::Clean => Ok(()),
+            },
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => {
+                if catalog.seal() == self.seal {
+                    Ok(())
+                } else {
+                    Err(AsteropeError::CatalogChecksumMismatch)
+                }
+            }
+        };
+        *state = TableScrub::default();
+        Some(outcome)
     }
 
     /// Forgets the tracked attitude; the next frame starts with a search.
@@ -252,10 +457,29 @@ impl<'a> StarTracker<'a> {
     /// undoes a rolling shutter, and the star fix corrects the gyro. Without
     /// [`StarTracker::enable_gyro`] this is [`StarTracker::update`] with no
     /// motion assumed.
+    #[cfg(feature = "alloc")]
     pub fn update_aided(&mut self, pixels: &[u16]) -> Result<AidedFix, AsteropeError> {
+        let mut scratch = Scratch::growing();
+        let aided = self.update_aided_in(pixels, &mut scratch)?;
+        Ok(AidedFix {
+            fix: fix_from(&aided.fix, &scratch),
+            attitude: aided.attitude,
+            sigma: aided.sigma,
+            gyro_bias: aided.gyro_bias,
+            innovation: aided.innovation,
+        })
+    }
+
+    /// [`StarTracker::update_aided`] in the memory of `scratch` and nowhere
+    /// else.
+    pub fn update_aided_in(
+        &mut self,
+        pixels: &[u16],
+        scratch: &mut Scratch,
+    ) -> Result<AidedFlightFix, AsteropeError> {
         let Some(mut aided) = self.aided else {
-            let fix = self.update(pixels, 0.0)?;
-            return Ok(AidedFix {
+            let fix = self.update_in(pixels, 0.0, scratch)?;
+            return Ok(AidedFlightFix {
                 attitude: fix.attitude(),
                 sigma: Vec3::ZERO,
                 gyro_bias: Vec3::ZERO,
@@ -263,7 +487,8 @@ impl<'a> StarTracker<'a> {
                 fix,
             });
         };
-        let detected = detect(&self.frame(pixels)?, &self.solver.detect)?;
+        detect_in(&self.frame(pixels)?, &self.solver.detect, scratch)?;
+        let detections = scratch.detections().len();
         let solver = SolverConfig {
             rolling: (aided.settings.row_time > 0.0 && aided.filter.is_some()).then_some(
                 RollingShutter {
@@ -295,10 +520,10 @@ impl<'a> StarTracker<'a> {
             config: &solver,
             track: &track,
         };
-        let update = self.tracker.update(&detected.detections, &scene, 0.0);
+        let update = self.tracker.update_in(&scene, 0.0, scratch)?;
 
         let mut innovation = None;
-        if let Some(solution) = &update.solution {
+        if let Some(solution) = &update.fit {
             let sigma = solution.sigma.map_or(
                 Vec3::new(FIRST_FIX_SIGMA, FIRST_FIX_SIGMA, FIRST_FIX_SIGMA),
                 |s| Vec3::new(s.about_x, s.about_y, s.about_boresight),
@@ -335,11 +560,11 @@ impl<'a> StarTracker<'a> {
         }
         self.aided = Some(aided);
         let filter = aided.filter;
-        Ok(AidedFix {
-            fix: Fix {
+        Ok(AidedFlightFix {
+            fix: FlightFix {
                 event: update.event,
-                solution: update.solution,
-                detections: detected.detections.len(),
+                fit: update.fit,
+                detections,
                 body_rate: aided.rate,
             },
             attitude: filter.map(|f| f.attitude()),
@@ -356,8 +581,26 @@ impl<'a> StarTracker<'a> {
     /// Processes the frame taken `dt` seconds after the previous one:
     /// solved from the predicted attitude when one is known, by a
     /// lost-in-space search otherwise. `pixels` is row-major, top row first.
+    #[cfg(feature = "alloc")]
     pub fn update(&mut self, pixels: &[u16], dt: f64) -> Result<Fix, AsteropeError> {
-        let detected = detect(&self.frame(pixels)?, &self.solver.detect)?;
+        let mut scratch = Scratch::growing();
+        let fix = self.update_in(pixels, dt, &mut scratch)?;
+        Ok(fix_from(&fix, &scratch))
+    }
+
+    /// [`StarTracker::update`] in the memory of `scratch` and nowhere else.
+    /// The matched stars of the fix are then in `Scratch::matches` and the
+    /// detections in `Scratch::detections`. Fails with `OutOfScratch` when
+    /// the memory is smaller than the frame needs
+    /// ([`StarTracker::scratch_layout`]).
+    pub fn update_in(
+        &mut self,
+        pixels: &[u16],
+        dt: f64,
+        scratch: &mut Scratch,
+    ) -> Result<FlightFix, AsteropeError> {
+        detect_in(&self.frame(pixels)?, &self.solver.detect, scratch)?;
+        let detections = scratch.detections().len();
         let scene = TrackScene {
             camera: &self.camera,
             index: &self.index,
@@ -365,37 +608,58 @@ impl<'a> StarTracker<'a> {
             config: &self.solver,
             track: &self.track,
         };
-        let update = self.tracker.update(&detected.detections, &scene, dt);
-        Ok(Fix {
+        let update = self.tracker.update_in(&scene, dt, scratch)?;
+        Ok(FlightFix {
             event: update.event,
-            solution: update.solution,
-            detections: detected.detections.len(),
+            fit: update.fit,
+            detections,
             body_rate: self.tracker.rate(),
         })
     }
 
     /// Solves one frame on its own by a lost-in-space search, leaving the
     /// tracking state untouched.
+    #[cfg(feature = "alloc")]
     pub fn solve(&self, pixels: &[u16]) -> Result<Fix, AsteropeError> {
-        let detected = detect(&self.frame(pixels)?, &self.solver.detect)?;
-        let lis = identify_detections(
-            &detected.detections,
-            &self.camera,
-            &self.index,
-            &self.catalog,
-            &self.solver,
-            0,
-            MAX_PYRAMIDS_PER_FRAME,
-        );
-        Ok(Fix {
-            event: if lis.solution.is_some() {
+        let mut scratch = Scratch::growing();
+        let fix = self.solve_in(pixels, &mut scratch)?;
+        Ok(fix_from(&fix, &scratch))
+    }
+
+    /// [`StarTracker::solve`] in the memory of `scratch` and nowhere else.
+    pub fn solve_in(
+        &self,
+        pixels: &[u16],
+        scratch: &mut Scratch,
+    ) -> Result<FlightFix, AsteropeError> {
+        detect_in(&self.frame(pixels)?, &self.solver.detect, scratch)?;
+        let (detections, mut work) = scratch.split();
+        let scene = Scene {
+            camera: &self.camera,
+            index: &self.index,
+            catalog: &self.catalog,
+            config: &self.solver,
+        };
+        let lis = identify(detections, &scene, 0, MAX_PYRAMIDS_PER_FRAME, &mut work)?;
+        Ok(FlightFix {
+            event: if lis.fit.is_some() {
                 TrackEvent::Acquired
             } else {
                 TrackEvent::Lost
             },
-            solution: lis.solution,
-            detections: detected.detections.len(),
+            fit: lis.fit,
+            detections: detections.len(),
             body_rate: Vec3::ZERO,
         })
+    }
+}
+
+#[cfg(feature = "alloc")]
+fn fix_from(fix: &FlightFix, scratch: &Scratch) -> Fix {
+    Fix {
+        event: fix.event,
+        solution: fix.fit.map(|fit| Solution::new(&fit, scratch.matches())),
+        detections: fix.detections,
+        body_rate: fix.body_rate,
     }
 }

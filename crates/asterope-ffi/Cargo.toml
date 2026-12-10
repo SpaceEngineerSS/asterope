@@ -13,8 +13,20 @@ rust-version.workspace = true
 [lib]
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["std"]
+# The allocator and the operating system: `asterope_tracker_new`.
+std = ["asterope-core/alloc"]
+# For firmware: build with `--no-default-features --features
+# bare-metal,panic-halt`. The library is then `no_std` and has no allocator.
+bare-metal = []
+# A panic handler that halts, for firmware that has none of its own. The
+# library is written not to panic; a program without `std` needs one anyway.
+panic-halt = []
+
 [dependencies]
-asterope-core.workspace = true
+asterope-core = { path = "../asterope-core", version = "0.2.0", default-features = false }
 
 [dev-dependencies]
+asterope-catalog = { path = "../asterope-catalog" }
 asterope-core = { workspace = true, features = ["sim"] }

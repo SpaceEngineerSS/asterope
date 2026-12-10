@@ -17,7 +17,8 @@ usage: asterope <command> [arguments]
       --hint DEG                where an unknown field of view is searched first (20)
       --scale-span F            focal-length search half-width (0.1 photographs, 0 sensor frames)
       --index FILE --catalog FILE   use an onboard index, as flight software does
-      --catalog FILE            another catalog, such as data/hip80.astc for narrow fields
+      --catalog FILE            another catalog, such as data/hip80.astc for narrow fields;
+                                builtin:hip65 names the one built in, which is the default
       --preset sensor|photo     detection settings; chosen from the file type by default
       --width W --height H      size of a headerless .raw frame
       --hdu NAME                image extension of a FITS file (AVEPIXEL by default
@@ -40,12 +41,15 @@ usage: asterope <command> [arguments]
       --seed N
 
   build-index <catalog.astc> <out.asti> --fov DEG
+  build-index --builtin hip65 <out.asti> --fov DEG   from the built-in catalog
       --width W --height H      sensor size (1024)
       --stars-per-field N       sets the faintest indexed magnitude (25)
       --mag M                   or give it directly
       --max-angle DEG           largest indexed separation (frame diagonal)
       --blend-px PX             close pairs excluded from patterns (4)
       --catalog-out FILE --catalog-margin MAG   also write the cut catalog (0.5)
+
+  catalog --builtin hip65 --out FILE   write the built-in catalog to a file
 
   replay <dir or frames...> --fov DEG
       --dt S                    time between frames (0.1)
@@ -91,6 +95,7 @@ fn main() -> ExitCode {
         "solve" => commands::solve(rest),
         "simulate" => commands::simulate_frames(rest),
         "build-index" => commands::build_index(rest),
+        "catalog" => commands::catalog(rest),
         "replay" => commands::replay(rest),
         "calibrate" => commands::calibrate_camera(rest),
         "compare-ecsv" => commands::compare_ecsv(rest),

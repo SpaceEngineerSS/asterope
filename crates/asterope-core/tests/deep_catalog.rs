@@ -14,7 +14,7 @@ use asterope_core::pipeline::SolverConfig;
 use asterope_core::sim::SensorModel;
 use asterope_core::validation::{run_trial, Scenario, TrialClass};
 
-const SHALLOW: &[u8] = include_bytes!("../../../data/hip65.astc");
+const SHALLOW: &[u8] = asterope_catalog::HIP65;
 const DEEP: &[u8] = include_bytes!("../../../data/hip80.astc");
 const TRIALS: u64 = 300;
 

@@ -19,7 +19,7 @@ use asterope_core::math::{Vec3, DEG};
 use asterope_core::pipeline::{SolverConfig, MAX_PYRAMIDS_PER_FRAME};
 use asterope_core::rng::{derive_seed, Rng};
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const TRIALS: u64 = 1_000_000;
 const SIDE: f64 = 1024.0;
 

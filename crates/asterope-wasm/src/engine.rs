@@ -29,7 +29,7 @@ use asterope_core::validation::{
     StressParameter, TrialClass,
 };
 
-const CATALOG: &[u8] = include_bytes!("../../../data/hip65.astc");
+const CATALOG: &[u8] = asterope_catalog::HIP65;
 const STARS_PER_FIELD: f64 = 25.0;
 const BLEND_PIXELS: f64 = 4.0;
 /// Largest star displacement between video frames, beyond the predicted

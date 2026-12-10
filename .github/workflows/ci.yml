@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, next]
   pull_request:
 
 jobs:
@@ -24,6 +24,12 @@ jobs:
         run: |
           cargo build --release -p asterope-core --target thumbv7em-none-eabihf
           cargo build --release -p asterope-core --target riscv32imac-unknown-none-elf
+      - name: Flight core and C library build without an allocator
+        run: |
+          cargo build --release -p asterope-core --no-default-features --target thumbv7em-none-eabihf
+          cargo build --release -p asterope-core --no-default-features --target riscv32imac-unknown-none-elf
+          cargo build --release -p asterope-ffi --no-default-features --features bare-metal,panic-halt --target thumbv7em-none-eabihf
+          ! nm target/thumbv7em-none-eabihf/release/libasterope_ffi.a 2>/dev/null | grep -E "__rust_alloc|__rg_alloc"
       - name: Bare-metal image links
         working-directory: examples/embedded
         run: |
@@ -34,8 +40,12 @@ jobs:
         working-directory: examples/emulated
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-arm
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-arm gcc-arm-none-eabi libnewlib-arm-none-eabi
           node run.mjs
+          node run.mjs --lent
+      - name: A C program runs the tracker on the emulated Cortex-M7 without an allocator
+        working-directory: examples/bare-metal-c
+        run: node run.mjs
       - name: C header is current and the C example builds and runs
         run: |
           cargo install cbindgen --locked
@@ -47,12 +57,56 @@ jobs:
              -o solve_c target/release/libasterope_ffi.a -lm -lpthread -ldl
           target/release/asterope simulate --out frame.raw --frames 3 --rate 0.3,0.5,0
           ./solve_c data/flight-14deg.astc data/flight-14deg.asti 1024 1024 14 frame-0000.raw frame-0001.raw frame-0002.raw
+      - name: Every command in the documentation runs
+        run: node scripts/check-doc-commands.mjs
+      - name: Crates package and build from their packages
+        run: cargo package --workspace --exclude xtask --exclude asterope-py --exclude asterope-wasm
       - name: Lost-in-space report
         run: target/release/asterope validate --trials 1000 --seed 1
       - uses: actions/upload-artifact@v4
         with:
           name: validation-report
           path: validation-report.*
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p asterope-catalog -p asterope-core -p asterope-io -p asterope-ffi -p asterope-cli --all-targets
+      - run: cargo check -p asterope-core --no-default-features
+
+  macos:
+    name: macOS on Arm
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p asterope-catalog -p asterope-core -p asterope-io -p asterope-ffi -p asterope-cli -p asterope-wasm
+
+  miri:
+    name: memory safety of the C interface (Miri)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo miri test -p asterope-ffi --features asterope-core/soft-float --test in_place small
+      - run: cargo miri test -p asterope-core --features soft-float --lib -- catalog::tests preprocess::
+
+  audit:
+    name: dependencies without known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
 
   python:
     runs-on: ubuntu-latest

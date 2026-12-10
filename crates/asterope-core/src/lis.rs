@@ -7,16 +7,18 @@
 //! the triangle through its three additional legs. Every pyramid is then
 //! verified against the whole field before a solution is reported.
 
-use alloc::vec;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use crate::attitude::{
     attitude_sigma, q_method, quest, radec_roll_from_attitude, svd_method, AttitudeSigma,
     Observation, RaDecRoll,
 };
-use crate::catalog::Catalog;
+use crate::catalog::Stars;
+use crate::error::AsteropeError;
 use crate::index::{IndexView, Pair, PairIndex, PairRange};
 use crate::math::{abs, cos, sqrt, Mat3, Quat, Vec3, ARCSEC, PI};
+use crate::scratch::{Claim, FieldStar, FitScratch, Scratch, SearchScratch, SolveScratch, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LisConfig {
@@ -46,7 +48,7 @@ pub struct LisConfig {
     pub verify_mag_limit: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StarMatch {
     pub detection: u32,
     pub catalog_index: u32,
@@ -55,6 +57,33 @@ pub struct StarMatch {
     pub residual_arcsec: f64,
 }
 
+/// A solved attitude without its list of matched stars, which stays in
+/// the working memory (`Scratch::matches`).
+#[derive(Clone, Copy, Debug)]
+pub struct Fit {
+    /// Attitude quaternion, ICRS -> sensor, scalar-last.
+    pub q: Quat,
+    pub attitude: Mat3,
+    pub pointing: RaDecRoll,
+    /// Number of matched stars.
+    pub matches: usize,
+    /// Detection indices of the confirming pyramid; `None` when the solution
+    /// came from a predicted attitude instead of a pattern search.
+    pub pyramid: Option<[u32; 4]>,
+    pub rms_arcsec: f64,
+    pub lambda_max: f64,
+    /// Rotation angle between the QUEST and q-method solutions, radians.
+    pub quest_q_method_delta: f64,
+    /// Rotation angle between the QUEST and SVD solutions, radians.
+    pub quest_svd_delta: f64,
+    pub sigma: Option<AttitudeSigma>,
+    /// Bound on the probability that this solution is a coincidence: the
+    /// binomial tail for its extra matches times the number of pyramids
+    /// verified before it was accepted (Bonferroni).
+    pub chance_probability: f64,
+}
+
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct Solution {
     /// Attitude quaternion, ICRS -> sensor, scalar-last.
@@ -78,110 +107,209 @@ pub struct Solution {
     pub chance_probability: f64,
 }
 
+#[cfg(feature = "alloc")]
 impl Solution {
+    /// A fit together with a copy of its matched stars.
+    pub fn new(fit: &Fit, matches: &[StarMatch]) -> Solution {
+        Solution {
+            q: fit.q,
+            attitude: fit.attitude,
+            pointing: fit.pointing,
+            matches: matches.to_vec(),
+            pyramid: fit.pyramid,
+            rms_arcsec: fit.rms_arcsec,
+            lambda_max: fit.lambda_max,
+            quest_q_method_delta: fit.quest_q_method_delta,
+            quest_svd_delta: fit.quest_svd_delta,
+            sigma: fit.sigma,
+            chance_probability: fit.chance_probability,
+        }
+    }
+
+    /// The solution without its list of matched stars.
+    pub fn fit(&self) -> Fit {
+        Fit {
+            q: self.q,
+            attitude: self.attitude,
+            pointing: self.pointing,
+            matches: self.matches.len(),
+            pyramid: self.pyramid,
+            rms_arcsec: self.rms_arcsec,
+            lambda_max: self.lambda_max,
+            quest_q_method_delta: self.quest_q_method_delta,
+            quest_svd_delta: self.quest_svd_delta,
+            sigma: self.sigma,
+            chance_probability: self.chance_probability,
+        }
+    }
+
     /// Refits the attitude to the same matches with one weight per
     /// detection (`weights[detection]`, the inverse variance of its
     /// centroid in any common unit). Matches and the acceptance statistics
     /// are kept; the attitude, residuals and uncertainty are replaced.
     /// Returns `false`, leaving the solution as it was, when the refit fails.
-    pub fn reweigh(&mut self, bodies: &[Vec3], catalog: &Catalog, weights: &[f64]) -> bool {
-        let observations: Option<Vec<Observation>> = self
-            .matches
-            .iter()
-            .map(|m| {
-                Some(Observation {
-                    body: *bodies.get(m.detection as usize)?,
-                    reference: catalog.stars().get(m.catalog_index as usize)?.dir,
-                    weight: *weights.get(m.detection as usize)?,
-                })
-            })
-            .collect();
-        let Some(mut observations) = observations else {
-            return false;
-        };
-        let mean =
-            observations.iter().map(|o| o.weight).sum::<f64>() / observations.len().max(1) as f64;
-        if !(mean > 0.0 && mean.is_finite()) {
+    pub fn reweigh<C: Stars>(&mut self, bodies: &[Vec3], catalog: &C, weights: &[f64]) -> bool {
+        let mut scratch = Scratch::growing();
+        let mut fit = self.fit();
+        let refitted = reweigh(
+            &mut fit,
+            &mut self.matches,
+            bodies,
+            catalog,
+            weights,
+            &mut scratch.fit,
+        );
+        if !matches!(refitted, Ok(true)) {
             return false;
         }
-        for o in &mut observations {
-            o.weight /= mean;
-        }
-        // A centroid spoiled by a hot pixel or a particle track keeps the
-        // weight its brightness earned it and would drag the fit. After
-        // each fit, a star whose residual is more than three times what its
-        // weight allows, on a scale taken from the median star so that the
-        // spoiled ones do not set it, has its weight cut in proportion
-        // (Huber's weights).
-        let given: Vec<f64> = observations.iter().map(|o| o.weight).collect();
-        let mut fit = match quest(&observations) {
-            Ok(fit) => fit,
-            Err(_) => return false,
-        };
-        for _ in 0..ROBUST_ROUNDS {
-            let attitude = fit.q.to_matrix();
-            let squared: Vec<f64> = observations
-                .iter()
-                .zip(given.iter())
-                .map(|(o, w)| {
-                    let residual = o.body.angle_to(attitude.mul_vec(o.reference));
-                    w * residual * residual
-                })
-                .collect();
-            let mut sorted = squared.clone();
-            sorted.sort_by(f64::total_cmp);
-            // The median of a squared two-dimensional normal error is
-            // 2 ln 2 times its variance per axis.
-            let scale = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0) / (2.0 * LN_2);
-            if !(scale > 0.0) {
-                break;
-            }
-            for ((o, w), z2) in observations
-                .iter_mut()
-                .zip(given.iter())
-                .zip(squared.iter())
-            {
-                let z = sqrt(z2 / scale);
-                o.weight = if z > ROBUST_LIMIT {
-                    w * ROBUST_LIMIT / z
-                } else {
-                    *w
-                };
-            }
-            fit = match quest(&observations) {
-                Ok(fit) => fit,
-                Err(_) => return false,
-            };
-        }
-        let attitude = fit.q.to_matrix();
-        let (mut sum_sq, mut weighted_sq) = (0.0, 0.0);
-        for (m, o) in self.matches.iter_mut().zip(observations.iter()) {
-            let residual = o.body.angle_to(attitude.mul_vec(o.reference));
-            sum_sq += residual * residual;
-            weighted_sq += o.weight * residual * residual;
-            m.residual_arcsec = residual / ARCSEC;
-        }
-        let dof = (2 * observations.len()).saturating_sub(3).max(1) as f64;
-        let unit_sigma = sqrt(weighted_sq / dof).max(0.1 * ARCSEC);
-        self.quest_q_method_delta = q_method(&observations)
-            .map(|(q, _)| q.angle_to(fit.q))
-            .unwrap_or(f64::NAN);
-        self.quest_svd_delta = svd_method(&observations)
-            .map(|q| q.angle_to(fit.q))
-            .unwrap_or(f64::NAN);
         self.q = fit.q;
-        self.attitude = attitude;
-        self.pointing = radec_roll_from_attitude(&attitude);
-        self.rms_arcsec = sqrt(sum_sq / observations.len().max(1) as f64) / ARCSEC;
+        self.attitude = fit.attitude;
+        self.pointing = fit.pointing;
+        self.rms_arcsec = fit.rms_arcsec;
         self.lambda_max = fit.lambda_max;
-        self.sigma = attitude_sigma(&observations, unit_sigma);
+        self.quest_q_method_delta = fit.quest_q_method_delta;
+        self.quest_svd_delta = fit.quest_svd_delta;
+        self.sigma = fit.sigma;
         true
     }
 }
 
+/// Refits `fit` to its `matches` with one weight per detection; see
+/// `Solution::reweigh`. `Ok(false)` leaves the attitude as it was.
+pub(crate) fn reweigh<C: Stars>(
+    fit: &mut Fit,
+    matches: &mut [StarMatch],
+    bodies: &[Vec3],
+    catalog: &C,
+    weights: &[f64],
+    scratch: &mut FitScratch,
+) -> Result<bool, AsteropeError> {
+    let FitScratch {
+        given,
+        squared,
+        sorted,
+        observations,
+    } = scratch;
+    observations.clear();
+    for m in matches.iter() {
+        let (Some(body), Some(star), Some(weight)) = (
+            bodies.get(m.detection as usize),
+            catalog.star(m.catalog_index as usize),
+            weights.get(m.detection as usize),
+        ) else {
+            return Ok(false);
+        };
+        observations.push(Observation {
+            body: *body,
+            reference: star.dir,
+            weight: *weight,
+        })?;
+    }
+    let mean = observations
+        .as_slice()
+        .iter()
+        .map(|o| o.weight)
+        .sum::<f64>()
+        / observations.len().max(1) as f64;
+    if !(mean > 0.0 && mean.is_finite()) {
+        return Ok(false);
+    }
+    for o in observations.as_mut_slice() {
+        o.weight /= mean;
+    }
+    // A centroid spoiled by a hot pixel or a particle track keeps the
+    // weight its brightness earned it and would drag the fit. After
+    // each fit, a star whose residual is more than three times what its
+    // weight allows, on a scale taken from the median star so that the
+    // spoiled ones do not set it, has its weight cut in proportion
+    // (Huber's weights).
+    given.clear();
+    for o in observations.as_slice() {
+        given.push(o.weight)?;
+    }
+    let mut solved = match quest(observations.as_slice()) {
+        Ok(solved) => solved,
+        Err(_) => return Ok(false),
+    };
+    for _ in 0..ROBUST_ROUNDS {
+        let attitude = solved.q.to_matrix();
+        squared.clear();
+        for (o, w) in observations.as_slice().iter().zip(given.as_slice()) {
+            let residual = o.body.angle_to(attitude.mul_vec(o.reference));
+            squared.push(w * residual * residual)?;
+        }
+        // Equal values are the same bits, so their order is not seen and
+        // the sort needs no memory of its own.
+        sorted.copy_from(squared.as_slice())?;
+        sorted.as_mut_slice().sort_unstable_by(f64::total_cmp);
+        // The median of a squared two-dimensional normal error is
+        // 2 ln 2 times its variance per axis.
+        let scale = sorted
+            .as_slice()
+            .get(sorted.len() / 2)
+            .copied()
+            .unwrap_or(0.0)
+            / (2.0 * LN_2);
+        if !(scale > 0.0) {
+            break;
+        }
+        for ((o, w), z2) in observations
+            .as_mut_slice()
+            .iter_mut()
+            .zip(given.as_slice())
+            .zip(squared.as_slice())
+        {
+            let z = sqrt(z2 / scale);
+            o.weight = if z > ROBUST_LIMIT {
+                w * ROBUST_LIMIT / z
+            } else {
+                *w
+            };
+        }
+        solved = match quest(observations.as_slice()) {
+            Ok(solved) => solved,
+            Err(_) => return Ok(false),
+        };
+    }
+    let observations = observations.as_slice();
+    let attitude = solved.q.to_matrix();
+    let (mut sum_sq, mut weighted_sq) = (0.0, 0.0);
+    for (m, o) in matches.iter_mut().zip(observations.iter()) {
+        let residual = o.body.angle_to(attitude.mul_vec(o.reference));
+        sum_sq += residual * residual;
+        weighted_sq += o.weight * residual * residual;
+        m.residual_arcsec = residual / ARCSEC;
+    }
+    let dof = (2 * observations.len()).saturating_sub(3).max(1) as f64;
+    let unit_sigma = sqrt(weighted_sq / dof).max(0.1 * ARCSEC);
+    fit.quest_q_method_delta = q_method(observations)
+        .map(|(q, _)| q.angle_to(solved.q))
+        .unwrap_or(f64::NAN);
+    fit.quest_svd_delta = svd_method(observations)
+        .map(|q| q.angle_to(solved.q))
+        .unwrap_or(f64::NAN);
+    fit.q = solved.q;
+    fit.attitude = attitude;
+    fit.pointing = radec_roll_from_attitude(&attitude);
+    fit.rms_arcsec = sqrt(sum_sq / observations.len().max(1) as f64) / ARCSEC;
+    fit.lambda_max = solved.lambda_max;
+    fit.sigma = attitude_sigma(observations, unit_sigma);
+    Ok(true)
+}
+
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default)]
 pub struct LisOutput {
     pub solution: Option<Solution>,
+    pub triads_tested: u32,
+    pub pyramids_tested: u32,
+}
+
+/// Result of a pattern search in lent memory; the matched stars of `fit`
+/// are in `Scratch::matches`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LisFit {
+    pub fit: Option<Fit>,
     pub triads_tested: u32,
     pub pyramids_tested: u32,
 }
@@ -208,23 +336,24 @@ fn other_end(pair: &Pair, star: u32) -> Option<u32> {
     }
 }
 
-struct Search<'a> {
-    bodies: &'a [Vec3],
-    index: IndexView<'a>,
-    catalog: &'a Catalog,
-    config: &'a LisConfig,
+struct Search<'s, 'a, C> {
+    bodies: &'s [Vec3],
+    index: IndexView<'s>,
+    catalog: &'s C,
+    config: &'s LisConfig,
     /// Head of each index star's partner list, valid when its stamp matches.
-    head: Vec<u32>,
-    stamp: Vec<u32>,
+    head: &'s mut Store<'a, u32>,
+    stamp: &'s mut Store<'a, u32>,
     generation: u32,
     /// `(partner, next link)` arena for the partner lists.
-    links: Vec<(u32, u32)>,
-    triangles: Vec<[u32; 3]>,
+    links: &'s mut Store<'a, (u32, u32)>,
+    triangles: [[u32; 3]; MAX_TRIANGLES],
+    triangle_count: usize,
 }
 
 const MAX_TRIANGLES: usize = 48;
 
-impl Search<'_> {
+impl<C: Stars> Search<'_, '_, C> {
     fn leg(&self, a: usize, b: usize) -> Option<f64> {
         Some(self.bodies.get(a)?.angle_to(*self.bodies.get(b)?))
     }
@@ -240,14 +369,15 @@ impl Search<'_> {
 
     /// Catalog triangles whose three legs match the observed triad `(i, j, k)`.
     /// Returns false when the triad is too ambiguous to be useful.
-    fn match_triangles(&mut self, i: usize, j: usize, k: usize) -> bool {
-        self.triangles.clear();
+    fn match_triangles(&mut self, i: usize, j: usize, k: usize) -> Result<bool, AsteropeError> {
+        self.triangle_count = 0;
         let (Some(ij), Some(ik), Some(jk)) = (self.leg(i, j), self.leg(i, k), self.leg(j, k))
         else {
-            return false;
+            return Ok(false);
         };
         let tolerance = self.config.tolerance;
-        let candidates = |angle: f64| self.index.range(angle - tolerance, angle + tolerance).len();
+        let index = self.index;
+        let candidates = |angle: f64| index.range(angle - tolerance, angle + tolerance).len();
 
         // The leg with the most candidate pairs is tested directly; the other
         // two meet at the "hub" vertex and are searched through the index.
@@ -263,34 +393,38 @@ impl Search<'_> {
         let (Some(b_hub), Some(b_a), Some(b_b)) =
             (self.bodies.get(hub), self.bodies.get(a), self.bodies.get(b))
         else {
-            return false;
+            return Ok(false);
         };
         let observed_handedness = b_hub.triple(*b_a, *b_b);
         let (ij, ik, jk) = (hub_a, hub_b, a_b);
 
-        self.build_partners(ik);
+        self.build_partners(ik)?;
 
         // The third leg is tested directly on the catalog directions.
         let cos_far = cos((jk + tolerance).min(PI));
         let cos_near = cos((jk - tolerance).max(0.0));
+        let (head, stamp, links) = (
+            self.head.as_slice(),
+            self.stamp.as_slice(),
+            self.links.as_slice(),
+        );
 
-        for pair in self.index.range(ij - tolerance, ij + tolerance) {
+        for pair in index.range(ij - tolerance, ij + tolerance) {
             for (star_i, star_j) in [(pair.a, pair.b), (pair.b, pair.a)] {
                 let slot = star_i as usize;
-                if self.stamp.get(slot) != Some(&self.generation) {
+                if stamp.get(slot) != Some(&self.generation) {
                     continue;
                 }
-                let (Some(ri), Some(rj)) = (self.index.star(star_i), self.index.star(star_j))
-                else {
+                let (Some(ri), Some(rj)) = (index.star(star_i), index.star(star_j)) else {
                     continue;
                 };
-                let mut cursor = self.head.get(slot).copied().unwrap_or(NO_LINK);
-                while let Some((star_k, next)) = self.links.get(cursor as usize).copied() {
+                let mut cursor = head.get(slot).copied().unwrap_or(NO_LINK);
+                while let Some((star_k, next)) = links.get(cursor as usize).copied() {
                     cursor = next;
                     if star_k == star_j {
                         continue;
                     }
-                    let Some(rk) = self.index.star(star_k) else {
+                    let Some(rk) = index.star(star_k) else {
                         continue;
                     };
                     let alignment = rj.dir.dot(rk.dir);
@@ -303,38 +437,41 @@ impl Search<'_> {
                     if abs(observed_handedness) > 1e-7 && handedness * observed_handedness < 0.0 {
                         continue;
                     }
-                    if self.triangles.len() >= MAX_TRIANGLES {
-                        return false;
-                    }
+                    let Some(entry) = self.triangles.get_mut(self.triangle_count) else {
+                        return Ok(false);
+                    };
                     let mut triangle = [0u32; 3];
                     for (slot, star) in slots.iter().zip([star_i, star_j, star_k]) {
-                        if let Some(entry) = triangle.get_mut(*slot) {
-                            *entry = star;
+                        if let Some(corner) = triangle.get_mut(*slot) {
+                            *corner = star;
                         }
                     }
-                    self.triangles.push(triangle);
+                    *entry = triangle;
+                    self.triangle_count += 1;
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// Builds, for every index star, the list of partners whose separation
     /// from it matches `angle`. A generation stamp makes clearing the list
     /// heads free between calls.
-    fn build_partners(&mut self, angle: f64) {
+    fn build_partners(&mut self, angle: f64) -> Result<(), AsteropeError> {
         let tolerance = self.config.tolerance;
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
-            self.stamp.fill(0);
+            self.stamp.as_mut_slice().fill(0);
             self.generation = 1;
         }
         self.links.clear();
         for pair in self.index.range(angle - tolerance, angle + tolerance) {
             for (from, to) in [(pair.a, pair.b), (pair.b, pair.a)] {
                 let slot = from as usize;
-                let (Some(stamp), Some(head)) = (self.stamp.get_mut(slot), self.head.get_mut(slot))
-                else {
+                let (Some(stamp), Some(head)) = (
+                    self.stamp.as_mut_slice().get_mut(slot),
+                    self.head.as_mut_slice().get_mut(slot),
+                ) else {
                     continue;
                 };
                 let previous = if *stamp == self.generation {
@@ -344,9 +481,10 @@ impl Search<'_> {
                 };
                 *stamp = self.generation;
                 *head = self.links.len() as u32;
-                self.links.push((to, previous));
+                self.links.push((to, previous))?;
             }
         }
+        Ok(())
     }
 
     /// Fourth catalog star consistent with observed star `r` for a matched triangle.
@@ -370,130 +508,217 @@ impl Search<'_> {
 }
 
 /// Detections, catalog and tolerances shared by every attitude solve.
-#[derive(Clone, Copy)]
-struct Scene<'a> {
+struct Scene<'a, C> {
     bodies: &'a [Vec3],
-    catalog: &'a Catalog,
+    catalog: &'a C,
     config: &'a LisConfig,
 }
 
-impl Scene<'_> {
-    fn observations(&self, pairs: &[(u32, u32)]) -> Vec<Observation> {
-        pairs
-            .iter()
-            .filter_map(|(detection, catalog_index)| {
-                Some(Observation {
-                    body: *self.bodies.get(*detection as usize)?,
-                    reference: self.catalog.stars().get(*catalog_index as usize)?.dir,
-                    weight: 1.0,
-                })
-            })
-            .collect()
+/// One observation for every `(detection, place in the field)` pair.
+fn observations(
+    bodies: &[Vec3],
+    field: &[FieldStar],
+    pairs: &[(u32, u32)],
+    out: &mut Store<Observation>,
+) -> Result<(), AsteropeError> {
+    out.clear();
+    for (detection, slot) in pairs {
+        if let (Some(body), Some(star)) =
+            (bodies.get(*detection as usize), field.get(*slot as usize))
+        {
+            out.push(Observation {
+                body: *body,
+                reference: star.dir,
+                weight: 1.0,
+            })?;
+        }
     }
+    Ok(())
+}
 
-    /// Associates every detection with the nearest predicted catalog star
-    /// within `radius` radians.
-    fn associate(&self, attitude: &Mat3, field: &[u32], radius: f64) -> Vec<(u32, u32)> {
-        let cos_radius = cos(radius);
-        let predicted: Vec<(u32, Vec3)> = field
-            .iter()
-            .filter_map(|catalog_index| {
-                let star = self.catalog.stars().get(*catalog_index as usize)?;
-                Some((*catalog_index, attitude.mul_vec(star.dir)))
-            })
-            .collect();
-        let mut best_for_star: Vec<(u32, u32, f64)> = Vec::new();
-        for (detection, body) in self.bodies.iter().enumerate() {
-            let mut best: Option<(u32, f64)> = None;
-            for (catalog_index, direction) in &predicted {
-                let alignment = direction.dot(*body);
-                if alignment >= cos_radius && best.is_none_or(|(_, a)| alignment > a) {
-                    best = Some((*catalog_index, alignment));
-                }
-            }
-            let Some((catalog_index, alignment)) = best else {
-                continue;
-            };
-            match best_for_star
-                .iter_mut()
-                .find(|(_, c, _)| *c == catalog_index)
-            {
-                Some(existing) if alignment > existing.2 => {
-                    *existing = (detection as u32, catalog_index, alignment);
-                }
-                Some(_) => {}
-                None => best_for_star.push((detection as u32, catalog_index, alignment)),
+/// Associates every detection with the nearest predicted field star within
+/// `radius` radians, as `(detection, place in the field)`.
+fn associate(
+    bodies: &[Vec3],
+    attitude: &Mat3,
+    field: &[FieldStar],
+    radius: f64,
+    predicted: &mut Store<Vec3>,
+    claims: &mut Store<Claim>,
+    out: &mut Store<(u32, u32)>,
+) -> Result<(), AsteropeError> {
+    let cos_radius = cos(radius);
+    predicted.clear();
+    predicted.reserve(field.len());
+    claims.reserve(bodies.len());
+    for star in field {
+        predicted.push(attitude.mul_vec(star.dir))?;
+    }
+    claims.clear();
+    for (detection, body) in bodies.iter().enumerate() {
+        let mut best: Option<(u32, f64)> = None;
+        for (slot, direction) in predicted.as_slice().iter().enumerate() {
+            let alignment = direction.dot(*body);
+            if alignment >= cos_radius && best.is_none_or(|(_, a)| alignment > a) {
+                best = Some((slot as u32, alignment));
             }
         }
-        best_for_star.iter().map(|(d, c, _)| (*d, *c)).collect()
+        let Some((slot, alignment)) = best else {
+            continue;
+        };
+        match claims
+            .as_mut_slice()
+            .iter_mut()
+            .find(|(_, s, _)| *s == slot)
+        {
+            Some(existing) if alignment > existing.2 => {
+                *existing = (detection as u32, slot, alignment);
+            }
+            Some(_) => {}
+            None => claims.push((detection as u32, slot, alignment))?,
+        }
     }
+    out.clear();
+    for (detection, slot, _) in claims.as_slice() {
+        out.push((*detection, *slot))?;
+    }
+    Ok(())
+}
 
-    /// Solves the attitude starting from `initial`: associates every
+/// How one attitude solve starts.
+struct Start<'a> {
+    initial: &'a Mat3,
+    /// Matches that must survive, as `(detection, catalog index)`: the
+    /// pyramid, or nothing when starting from a predicted attitude.
+    seed: &'a [(u32, u32)],
+    pyramid: Option<[u32; 4]>,
+    attempts: u32,
+    /// Association radius of the first pass, radians.
+    first_radius: f64,
+    /// The matched stars go to the scratch's `wider` list instead of its
+    /// `matches`, so that an earlier result is kept beside this one.
+    second_attempt: bool,
+}
+
+impl<C: Stars> Scene<'_, C> {
+    /// Solves the attitude starting from `start.initial`: associates every
     /// detection with the catalog, refits, and applies the acceptance test.
-    ///
-    /// `seed` holds matches that must survive (the pyramid, or nothing when
-    /// starting from a predicted attitude) and `first_radius` is the
-    /// association radius of the first pass.
     fn solve_from(
         &self,
-        initial: &Mat3,
-        seed: &[(u32, u32)],
-        pyramid: Option<[u32; 4]>,
-        attempts: u32,
-        first_radius: f64,
-    ) -> Option<Solution> {
-        let boresight = initial.r2;
+        start: &Start,
+        scratch: &mut SolveScratch,
+    ) -> Result<Option<Fit>, AsteropeError> {
+        let SolveScratch {
+            field,
+            predicted,
+            claims,
+            matched,
+            again,
+            observations: fitted,
+            matches,
+            wider,
+        } = scratch;
+        let out = if start.second_attempt { wider } else { matches };
+        out.clear();
+
+        let first_radius = start.first_radius;
+        let boresight = start.initial.r2;
         let margin = 2.0 * first_radius.max(self.config.match_radius);
-        let cos_field = cos((self.config.field_radius + margin).min(PI));
+        let reach = (self.config.field_radius + margin).min(PI);
+        let cos_field = cos(reach);
         let cos_inside = cos(self.config.field_radius);
         let mut inside = 0usize;
-        let field: Vec<u32> = self
-            .catalog
-            .stars()
-            .iter()
-            .enumerate()
-            .take_while(|(_, s)| s.mag <= self.config.verify_mag_limit)
-            .filter(|(_, s)| {
-                let alignment = s.dir.dot(boresight);
+        field.clear();
+        self.catalog.gather(
+            boresight,
+            reach,
+            self.config.verify_mag_limit,
+            |catalog_index, star| {
+                let alignment = star.dir.dot(boresight);
                 if alignment >= cos_inside {
                     inside += 1;
                 }
-                alignment >= cos_field
-            })
-            .map(|(i, _)| i as u32)
-            .collect();
+                if alignment >= cos_field {
+                    field.push(FieldStar::new(catalog_index, star))?;
+                }
+                Ok(())
+            },
+        )?;
+        let field = field.as_slice();
 
-        let mut matched = self.associate(initial, &field, first_radius);
+        // The pyramid by its places in the field. A pyramid star outside
+        // the field can not be matched, and the solution would be turned
+        // away for it in the end.
+        let mut seeded = [(0u32, 0u32); 4];
+        let Some(seeded) = seeded.get_mut(..start.seed.len()) else {
+            return Ok(None);
+        };
+        for (target, (detection, catalog_index)) in seeded.iter_mut().zip(start.seed) {
+            let Some(slot) = field
+                .iter()
+                .position(|star| star.catalog_index == *catalog_index)
+            else {
+                return Ok(None);
+            };
+            *target = (*detection, slot as u32);
+        }
+        let seed: &[(u32, u32)] = seeded;
+
+        associate(
+            self.bodies,
+            start.initial,
+            field,
+            first_radius,
+            predicted,
+            claims,
+            matched,
+        )?;
         if matched.len() < 4 {
-            return None;
+            return Ok(None);
         }
         // With nothing but the pyramid matched, refining would reproduce the
         // same attitude and the same four matches.
         if !seed.is_empty()
             && matched.len() == seed.len()
-            && seed.iter().all(|pair| matched.contains(pair))
+            && seed.iter().all(|pair| matched.as_slice().contains(pair))
         {
-            return None;
+            return Ok(None);
         }
-        let mut solution = quest(&self.observations(&matched)).ok()?;
+        observations(self.bodies, field, matched.as_slice(), fitted)?;
+        let Ok(mut solution) = quest(fitted.as_slice()) else {
+            return Ok(None);
+        };
         // Fit, associate again, and repeat while that brings more stars in.
         // A first fit to stars that lie close together leaves the roll loose
         // and the far stars out of reach; each round pulls in the nearest
         // of them and tightens it. Two rounds are always made.
         for round in 0..MAX_REFINEMENT_ROUNDS {
-            let again = self.associate(&solution.q.to_matrix(), &field, self.config.match_radius);
+            associate(
+                self.bodies,
+                &solution.q.to_matrix(),
+                field,
+                self.config.match_radius,
+                predicted,
+                claims,
+                again,
+            )?;
             if again.len() < 4 {
-                return None;
+                return Ok(None);
             }
             let grew = again.len() > matched.len();
-            matched = again;
-            solution = quest(&self.observations(&matched)).ok()?;
+            matched.copy_from(again.as_slice())?;
+            observations(self.bodies, field, matched.as_slice(), fitted)?;
+            solution = match quest(fitted.as_slice()) {
+                Ok(solution) => solution,
+                Err(_) => return Ok(None),
+            };
             if round >= 1 && !grew {
                 break;
             }
         }
+        let matched = matched.as_slice();
         if seed.iter().any(|pair| !matched.contains(pair)) {
-            return None;
+            return Ok(None);
         }
 
         // Stars per steradian near the boresight times the association disc
@@ -507,100 +732,141 @@ impl Scene<'_> {
         // Every verified pyramid is another chance for a coincidence, so the
         // tail probability is scaled by the number of attempts (Bonferroni).
         let chance_probability =
-            (binomial_tail(trials, extra, single) * f64::from(attempts.max(1))).min(1.0);
+            (binomial_tail(trials, extra, single) * f64::from(start.attempts.max(1))).min(1.0);
         if matched.len() < self.config.min_matches
             || chance_probability > self.config.max_chance_probability
         {
-            return None;
+            return Ok(None);
         }
 
-        let observations = self.observations(&matched);
+        observations(self.bodies, field, matched, fitted)?;
+        let fitted = fitted.as_slice();
         let attitude = solution.q.to_matrix();
         let mut sum_sq = 0.0;
-        let matches: Vec<StarMatch> = matched
-            .iter()
-            .zip(observations.iter())
-            .filter_map(|((detection, catalog_index), o)| {
-                let star = self.catalog.stars().get(*catalog_index as usize)?;
-                let residual = o.body.angle_to(attitude.mul_vec(o.reference));
-                sum_sq += residual * residual;
-                Some(StarMatch {
-                    detection: *detection,
-                    catalog_index: *catalog_index,
-                    hip: star.hip,
-                    mag: star.mag,
-                    residual_arcsec: residual / ARCSEC,
-                })
-            })
-            .collect();
-        let rms = sqrt(sum_sq / matches.len().max(1) as f64);
+        for ((detection, slot), o) in matched.iter().zip(fitted.iter()) {
+            let Some(star) = field.get(*slot as usize) else {
+                continue;
+            };
+            let residual = o.body.angle_to(attitude.mul_vec(o.reference));
+            sum_sq += residual * residual;
+            out.push(StarMatch {
+                detection: *detection,
+                catalog_index: star.catalog_index,
+                hip: star.hip,
+                mag: star.mag,
+                residual_arcsec: residual / ARCSEC,
+            })?;
+        }
+        let rms = sqrt(sum_sq / out.len().max(1) as f64);
         // Per-star direction error from the fit, floored so a perfect fit of
         // few stars does not claim zero uncertainty.
-        let dof = (2 * matches.len()).saturating_sub(3).max(1) as f64;
+        let dof = (2 * out.len()).saturating_sub(3).max(1) as f64;
         let star_sigma = sqrt(sum_sq / dof).max(0.1 * ARCSEC);
-        let quest_q_method_delta = q_method(&observations)
+        let quest_q_method_delta = q_method(fitted)
             .map(|(q, _)| q.angle_to(solution.q))
             .unwrap_or(f64::NAN);
-        let quest_svd_delta = svd_method(&observations)
+        let quest_svd_delta = svd_method(fitted)
             .map(|q| q.angle_to(solution.q))
             .unwrap_or(f64::NAN);
 
-        Some(Solution {
+        Ok(Some(Fit {
             q: solution.q,
             attitude,
             pointing: radec_roll_from_attitude(&attitude),
-            matches,
-            pyramid,
+            matches: out.len(),
+            pyramid: start.pyramid,
             rms_arcsec: rms / ARCSEC,
             lambda_max: solution.lambda_max,
             quest_q_method_delta,
             quest_svd_delta,
-            sigma: attitude_sigma(&observations, star_sigma),
+            sigma: attitude_sigma(fitted, star_sigma),
             chance_probability,
-        })
+        }))
     }
 }
 
-impl Search<'_> {
-    fn verify(&self, pyramid: [usize; 4], stars: [u32; 4], attempts: u32) -> Option<Solution> {
-        let seed: Vec<(u32, u32)> = pyramid
-            .iter()
-            .zip(stars.iter())
-            .filter_map(|(d, s)| Some((*d as u32, self.index.star(*s)?.catalog_index)))
-            .collect();
-        if seed.len() != 4 {
-            return None;
+impl<C: Stars> Search<'_, '_, C> {
+    fn verify(
+        &self,
+        pyramid: [usize; 4],
+        stars: [u32; 4],
+        attempts: u32,
+        scratch: &mut SolveScratch,
+    ) -> Result<Option<Fit>, AsteropeError> {
+        let mut seed = [(0u32, 0u32); 4];
+        for (target, (d, s)) in seed.iter_mut().zip(pyramid.iter().zip(stars.iter())) {
+            let Some(star) = self.index.star(*s) else {
+                return Ok(None);
+            };
+            *target = (*d as u32, star.catalog_index);
         }
         let scene = self.scene();
-        let initial = quest(&scene.observations(&seed)).ok()?.q.to_matrix();
+        let mut first_fit = [Observation {
+            body: Vec3::ZERO,
+            reference: Vec3::ZERO,
+            weight: 1.0,
+        }; 4];
+        let mut known = 0;
+        for (detection, catalog_index) in seed {
+            if let (Some(body), Some(star), Some(slot)) = (
+                self.bodies.get(detection as usize),
+                self.catalog.star(catalog_index as usize),
+                first_fit.get_mut(known),
+            ) {
+                slot.body = *body;
+                slot.reference = star.dir;
+                known += 1;
+            }
+        }
+        let Ok(initial) = quest(first_fit.get(..known).unwrap_or(&[])) else {
+            return Ok(None);
+        };
+        let initial = initial.q.to_matrix();
         let [a, b, c, d] = pyramid;
         let pyramid = Some([a as u32, b as u32, c as u32, d as u32]);
-        let first =
-            scene.solve_from(&initial, &seed, pyramid, attempts, self.config.match_radius)?;
+        let first = scene.solve_from(
+            &Start {
+                initial: &initial,
+                seed: &seed,
+                pyramid,
+                attempts,
+                first_radius: self.config.match_radius,
+                second_attempt: false,
+            },
+            scratch,
+        )?;
+        let Some(first) = first else {
+            return Ok(None);
+        };
         // A fit that rests on a few stars close together, one of them
         // perhaps mismatched, can be off about the boresight by more than
         // the match radius reaches at the far side of the field. When under
         // half the detections were matched, the stars are gathered again in
         // a wider ring around the attitude found, and the result is kept if
         // it explains more of them.
-        if 2 * first.matches.len() < self.bodies.len() {
+        if 2 * first.matches < self.bodies.len() {
             let wider = scene.solve_from(
-                &first.attitude,
-                &[],
-                pyramid,
-                attempts,
-                REGATHER_RADII * self.config.match_radius,
-            );
+                &Start {
+                    initial: &first.attitude,
+                    seed: &[],
+                    pyramid,
+                    attempts,
+                    first_radius: REGATHER_RADII * self.config.match_radius,
+                    second_attempt: true,
+                },
+                scratch,
+            )?;
             if let Some(wider) = wider {
-                if wider.matches.len() > first.matches.len() {
-                    return Some(wider);
+                if wider.matches > first.matches {
+                    scratch.matches.copy_from(scratch.wider.as_slice())?;
+                    return Ok(Some(wider));
                 }
             }
         }
-        Some(first)
+        Ok(Some(first))
     }
 
-    fn scene(&self) -> Scene<'_> {
+    fn scene(&self) -> Scene<'_, C> {
         Scene {
             bodies: self.bodies,
             catalog: self.catalog,
@@ -614,22 +880,48 @@ impl Search<'_> {
 /// stars within `window` radians of their predicted positions, then refined
 /// and accepted exactly like a pattern-search solution. `bodies` are
 /// sensor-frame unit vectors of the detections.
-pub fn solve_from_prior(
+#[cfg(feature = "alloc")]
+pub fn solve_from_prior<C: Stars>(
     bodies: &[Vec3],
-    catalog: &Catalog,
+    catalog: &C,
     prior: &Mat3,
     window: f64,
     config: &LisConfig,
 ) -> Option<Solution> {
+    let mut scratch = Scratch::growing();
+    let fit = prior_fit(bodies, catalog, prior, window, config, &mut scratch.solve).ok()??;
+    Some(Solution::new(&fit, scratch.matches()))
+}
+
+/// `solve_from_prior` in lent memory.
+pub(crate) fn prior_fit<C: Stars>(
+    bodies: &[Vec3],
+    catalog: &C,
+    prior: &Mat3,
+    window: f64,
+    config: &LisConfig,
+    scratch: &mut SolveScratch,
+) -> Result<Option<Fit>, AsteropeError> {
+    scratch.matches.clear();
     if !(window > 0.0) || !(config.match_radius > 0.0) {
-        return None;
+        return Ok(None);
     }
     Scene {
         bodies,
         catalog,
         config,
     }
-    .solve_from(prior, &[], None, 1, window)
+    .solve_from(
+        &Start {
+            initial: prior,
+            seed: &[],
+            pyramid: None,
+            attempts: 1,
+            first_radius: window,
+            second_attempt: false,
+        },
+        scratch,
+    )
 }
 
 /// `P(X >= k)` for `X ~ Binomial(n, p)`.
@@ -654,27 +946,81 @@ pub fn binomial_tail(n: usize, k: usize, p: f64) -> f64 {
 
 /// Identifies the stars behind `bodies` (sensor-frame unit vectors, brightest
 /// first) and solves for the attitude.
-pub fn identify(
+#[cfg(feature = "alloc")]
+pub fn identify<C: Stars>(
     bodies: &[Vec3],
     index: &PairIndex,
-    catalog: &Catalog,
+    catalog: &C,
     config: &LisConfig,
 ) -> LisOutput {
-    let mut output = LisOutput::default();
+    let mut scratch = Scratch::growing();
+    let found = search(
+        bodies,
+        index,
+        catalog,
+        config,
+        &mut scratch.search,
+        &mut scratch.solve,
+    );
+    match found {
+        Ok(found) => LisOutput {
+            solution: found.fit.map(|fit| Solution::new(&fit, scratch.matches())),
+            triads_tested: found.triads_tested,
+            pyramids_tested: found.pyramids_tested,
+        },
+        // Memory that grows is never refused.
+        Err(_) => LisOutput::default(),
+    }
+}
+
+/// The pattern search in lent memory: the matched stars of the result are
+/// in `Scratch::matches`. Fails with `OutOfScratch` when the memory is
+/// smaller than the search needs.
+pub fn identify_in<C: Stars>(
+    bodies: &[Vec3],
+    index: &PairIndex,
+    catalog: &C,
+    config: &LisConfig,
+    scratch: &mut Scratch,
+) -> Result<LisFit, AsteropeError> {
+    search(
+        bodies,
+        index,
+        catalog,
+        config,
+        &mut scratch.search,
+        &mut scratch.solve,
+    )
+}
+
+pub(crate) fn search<C: Stars>(
+    bodies: &[Vec3],
+    index: &PairIndex,
+    catalog: &C,
+    config: &LisConfig,
+    memory: &mut SearchScratch,
+    solve: &mut SolveScratch,
+) -> Result<LisFit, AsteropeError> {
+    let mut output = LisFit::default();
+    solve.matches.clear();
     let n = bodies.len().min(config.pattern_stars);
     if n < 4 || !(config.tolerance > 0.0) || !(config.match_radius > 0.0) {
-        return output;
+        return Ok(output);
     }
+    memory.head.fill(index.star_count(), NO_LINK)?;
+    memory.stamp.fill(index.star_count(), 0)?;
+    memory.links.clear();
     let mut search = Search {
         bodies,
         index: index.view(),
         catalog,
         config,
-        head: vec![NO_LINK; index.star_count()],
-        stamp: vec![0; index.star_count()],
+        head: &mut memory.head,
+        stamp: &mut memory.stamp,
         generation: 0,
-        links: Vec::new(),
-        triangles: Vec::new(),
+        links: &mut memory.links,
+        triangles: [[0; 3]; MAX_TRIANGLES],
+        triangle_count: 0,
     };
 
     // Mortari's triad ordering: stepping by index offsets keeps a single
@@ -685,13 +1031,14 @@ pub fn identify(
                 let j = i + dj;
                 let k = j + dk;
                 if output.triads_tested as usize >= config.max_triads {
-                    return output;
+                    solve.matches.clear();
+                    return Ok(output);
                 }
                 output.triads_tested += 1;
-                if !search.match_triangles(i, j, k) {
+                if !search.match_triangles(i, j, k)? {
                     continue;
                 }
-                for t in 0..search.triangles.len() {
+                for t in 0..search.triangle_count {
                     let Some(triangle) = search.triangles.get(t).copied() else {
                         continue;
                     };
@@ -704,22 +1051,24 @@ pub fn identify(
                             .saturating_add(output.pyramids_tested)
                             .saturating_add(1);
                         if attempts > config.max_pyramids {
-                            return output;
+                            solve.matches.clear();
+                            return Ok(output);
                         }
                         output.pyramids_tested += 1;
                         let [a, b, c] = triangle;
-                        if let Some(solution) =
-                            search.verify([i, j, k, r], [a, b, c, fourth], attempts)
+                        if let Some(fit) =
+                            search.verify([i, j, k, r], [a, b, c, fourth], attempts, solve)?
                         {
-                            output.solution = Some(solution);
-                            return output;
+                            output.fit = Some(fit);
+                            return Ok(output);
                         }
                     }
                 }
             }
         }
     }
-    output
+    solve.matches.clear();
+    Ok(output)
 }
 
 #[cfg(test)]

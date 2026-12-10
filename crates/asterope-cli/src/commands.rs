@@ -1,5 +1,6 @@
 //! `solve`, `simulate`, `build-index` and `replay`.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
@@ -27,10 +28,8 @@ use asterope_core::track::{propagate, TrackEvent};
 use crate::args::Args;
 use crate::frame_io::{self, Image};
 
-/// The catalog built into the command. A copy of `data/hip65.astc`, kept
-/// inside the crate so that the published package holds it; a test
-/// compares the two.
-pub const CATALOG: &[u8] = include_bytes!("../data/hip65.astc");
+/// The catalog the commands use when none is named.
+pub const CATALOG: &[u8] = asterope_catalog::HIP65;
 pub const STARS_PER_FIELD: f64 = 25.0;
 pub const BLEND_PIXELS: f64 = 4.0;
 
@@ -40,9 +39,29 @@ fn text(error: impl std::fmt::Display) -> Box<dyn Error> {
     error.to_string().into()
 }
 
+/// A built-in catalog by name, with the names there are in the error.
+fn builtin(name: &str) -> Result<&'static [u8], Box<dyn Error>> {
+    asterope_catalog::builtin(name).ok_or_else(|| {
+        format!(
+            "no built-in catalog named {name}; there is {}",
+            asterope_catalog::NAMES.join(", ")
+        )
+        .into()
+    })
+}
+
+/// The bytes of a catalog named on the command line: a file, or
+/// `builtin:NAME` for one that is built in.
+fn catalog_bytes(named: &str) -> Result<Cow<'static, [u8]>, Box<dyn Error>> {
+    Ok(match named.strip_prefix("builtin:") {
+        Some(name) => Cow::Borrowed(builtin(name)?),
+        None => Cow::Owned(fs::read(named).map_err(|e| format!("{named}: {e}"))?),
+    })
+}
+
 fn load_catalog(args: &Args) -> Result<Catalog, Box<dyn Error>> {
     let catalog = match args.text("catalog") {
-        Some(path) => Catalog::parse(&fs::read(path)?),
+        Some(named) => Catalog::parse(&catalog_bytes(named)?),
         None => Catalog::parse(CATALOG),
     }
     .map_err(text)?;
@@ -540,11 +559,37 @@ pub fn simulate_frames(args: &[String]) -> CommandResult {
     Ok(())
 }
 
-/// `asterope build-index <catalog.astc> <out.asti> --fov DEG [options]`
+/// `asterope catalog --builtin NAME --out FILE`: writes a built-in catalog
+/// to a file, for the tools that read one.
+pub fn catalog(args: &[String]) -> CommandResult {
+    let args = Args::parse(args, &["builtin", "out"], &[])?;
+    let (Some(name), Some(path)) = (args.text("builtin"), args.text("out")) else {
+        return Err(format!(
+            "usage: asterope catalog --builtin NAME --out FILE (built in: {})",
+            asterope_catalog::NAMES.join(", ")
+        )
+        .into());
+    };
+    let bytes = builtin(name)?;
+    let stars = Catalog::parse(bytes).map_err(text)?;
+    fs::write(path, bytes)?;
+    println!(
+        "{} stars (V <= {:.2}), {} bytes -> {}",
+        stars.len(),
+        stars.mag_limit(),
+        bytes.len(),
+        path
+    );
+    Ok(())
+}
+
+/// `asterope build-index <catalog.astc> <out.asti> --fov DEG [options]`, or
+/// with `--builtin NAME` in place of the catalog file.
 pub fn build_index(args: &[String]) -> CommandResult {
     let args = Args::parse(
         args,
         &[
+            "builtin",
             "fov",
             "width",
             "height",
@@ -557,13 +602,18 @@ pub fn build_index(args: &[String]) -> CommandResult {
         ],
         &[],
     )?;
-    let [input, output] = args.positional() else {
-        return Err(
-            "usage: asterope build-index <catalog.astc> <out.asti> --fov DEG [options]".into(),
-        );
+    let (input, output) = match (args.text("builtin"), args.positional()) {
+        (Some(name), [output]) => (Cow::Borrowed(builtin(name)?), output),
+        (None, [input, output]) => (catalog_bytes(input)?, output),
+        _ => {
+            return Err(
+                "usage: asterope build-index <catalog.astc> <out.asti> --fov DEG [options]\n       asterope build-index --builtin hip65 <out.asti> --fov DEG [options]"
+                    .into(),
+            )
+        }
     };
     let fov: f64 = args.value("fov")?.ok_or("--fov <deg> is required")?;
-    let catalog = Catalog::parse(&fs::read(input)?).map_err(text)?;
+    let catalog = Catalog::parse(&input).map_err(text)?;
     let camera = Camera::from_fov(
         args.value_or("width", 1024)?,
         args.value_or("height", 1024)?,

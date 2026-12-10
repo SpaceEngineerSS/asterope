@@ -15,23 +15,39 @@
 //! `node run.mjs` builds it, runs it and prints the table. An emulator
 //! counts instructions; it does not model caches, memory wait states or a
 //! real clock, so none of this is a timing on hardware.
+//!
+//! `node run.mjs --lent` builds the image without the `heap` feature and
+//! with `lent`: no allocator is linked, the tracker is built through the C
+//! interface in a buffer set aside at link time, and both tables are read
+//! where they lie. The bits have to be the same.
+//!
+//! `node run.mjs --stages` also prints what the parts of a frame cost.
 
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "heap")]
 extern crate alloc;
 
+#[cfg(feature = "heap")]
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
+#[cfg(feature = "heap")]
 use core::panic::PanicInfo;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+#[cfg(feature = "heap")]
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(feature = "heap")]
 use asterope_core::camera::Camera;
+#[cfg(feature = "heap")]
 use asterope_core::flight::StarTracker;
+#[cfg(feature = "heap")]
 use asterope_core::math::DEG;
+#[cfg(feature = "heap")]
 use asterope_core::track::TrackEvent;
 
 include!(concat!(env!("OUT_DIR"), "/expected.rs"));
@@ -59,9 +75,11 @@ static SECOND_FRAME: Pixels = Pixels(*include_bytes!(concat!(env!("OUT_DIR"), "/
 /// The decoded catalog, 426 kB, and everything one frame allocates: the
 /// arena gives nothing back before the frame is done, so it has to hold
 /// the sum, about 1 MB.
+#[cfg(feature = "heap")]
 const HEAP_BYTES: usize = 1792 << 10;
 
 /// The frame arena of `examples/embedded`, with the highest level kept.
+#[cfg(feature = "heap")]
 struct Heap {
     memory: UnsafeCell<[u8; HEAP_BYTES]>,
     used: AtomicUsize,
@@ -70,8 +88,10 @@ struct Heap {
 }
 
 // SAFETY: one thread of execution; the only interrupt does not allocate.
+#[cfg(feature = "heap")]
 unsafe impl Sync for Heap {}
 
+#[cfg(feature = "heap")]
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let start = self
@@ -91,6 +111,7 @@ unsafe impl GlobalAlloc for Heap {
     unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
 }
 
+#[cfg(feature = "heap")]
 #[global_allocator]
 static HEAP: Heap = Heap {
     memory: UnsafeCell::new([0; HEAP_BYTES]),
@@ -250,6 +271,133 @@ fn frame(index: usize) -> &'static [u16] {
     unsafe { core::slice::from_raw_parts(pixels.0.as_ptr().cast::<u16>(), WIDTH * HEIGHT) }
 }
 
+/// Everything the tracker of the `lent` image uses beside the stack: the
+/// tracker itself and the working memory of a frame.
+#[cfg(not(feature = "heap"))]
+const ARENA_BYTES: usize = 1536 << 10;
+
+#[cfg(not(feature = "heap"))]
+#[repr(C, align(8))]
+struct Arena(UnsafeCell<[u8; ARENA_BYTES]>);
+
+// SAFETY: one thread of execution, and the tracker is the arena's only user.
+#[cfg(not(feature = "heap"))]
+unsafe impl Sync for Arena {}
+
+#[cfg(not(feature = "heap"))]
+static ARENA: Arena = Arena(UnsafeCell::new([0; ARENA_BYTES]));
+
+/// The two frames through the C interface, in the arena and without an
+/// allocator.
+#[cfg(not(feature = "heap"))]
+fn run() -> Result<bool, fmt::Error> {
+    use asterope_ffi::{
+        asterope_tracker_init, asterope_tracker_scrub, asterope_tracker_size,
+        asterope_tracker_update, AsteropeCamera, AsteropeEvent, AsteropeFix, AsteropeStatus,
+    };
+
+    let mut out = Console;
+    restart_clock();
+    calibration_loop(3_000_000);
+    let per_tick = 9_000_000.0 / ticks() as f64;
+    writeln!(out, "instructions per clock tick: {per_tick:.3}")?;
+
+    let camera = AsteropeCamera {
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        fov_x_deg: 14.0,
+        k1: 0.0,
+        k2: 0.0,
+        k3: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+        equidistant: 0,
+    };
+    let mut needed = 0usize;
+    let mut tracker = core::ptr::null_mut();
+    // SAFETY: the tables are statics, the arena is used by nothing else and
+    // is aligned to eight bytes.
+    let status = unsafe {
+        asterope_tracker_size(
+            &camera,
+            CATALOG.as_ptr(),
+            CATALOG.len(),
+            INDEX.as_ptr(),
+            INDEX.len(),
+            &mut needed,
+        );
+        asterope_tracker_init(
+            ARENA.0.get().cast(),
+            ARENA_BYTES,
+            &camera,
+            CATALOG.as_ptr(),
+            CATALOG.len(),
+            INDEX.as_ptr(),
+            INDEX.len(),
+            &mut tracker,
+        )
+    };
+    writeln!(
+        out,
+        "tracker memory: {needed} bytes of {ARENA_BYTES} set aside, no allocator"
+    )?;
+    if status != AsteropeStatus::Ok {
+        writeln!(out, "the tracker could not be set up")?;
+        return Ok(false);
+    }
+
+    let mut all_equal = true;
+    for (index, expected) in EXPECTED.iter().enumerate() {
+        let pixels = frame(index);
+        let mut fix = AsteropeFix {
+            event: AsteropeEvent::Lost,
+            solved: 0,
+            q: [0.0; 4],
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            roll_deg: 0.0,
+            rms_arcsec: 0.0,
+            sigma_arcsec: [0.0; 3],
+            chance_probability: 0.0,
+            body_rate_deg_s: [0.0; 3],
+            matches: 0,
+            detections: 0,
+        };
+        restart_clock();
+        // SAFETY: a live tracker and a whole frame.
+        let status = unsafe {
+            asterope_tracker_update(tracker, pixels.as_ptr(), pixels.len(), FRAME_PERIOD, &mut fix)
+        };
+        let instructions = ticks() as f64 * per_tick;
+        let event = match (status, fix.event) {
+            (AsteropeStatus::Ok, AsteropeEvent::Acquired) => "acquired",
+            (AsteropeStatus::Ok, AsteropeEvent::Tracked) => "tracked",
+            (AsteropeStatus::Ok, AsteropeEvent::Coasting) => "coasting",
+            (AsteropeStatus::Ok, AsteropeEvent::Lost) => "lost",
+            _ => "error",
+        };
+        let equal = fix.solved != 0 && fix.q.map(f64::to_bits) == *expected;
+        all_equal &= equal;
+        writeln!(
+            out,
+            "frame {index}: {event}, bits equal: {equal}, instructions: {instructions:.0}, heap: 0 bytes, stack: {} bytes",
+            stack_in_use()
+        )?;
+    }
+    restart_clock();
+    // SAFETY: a live tracker.
+    let status = unsafe { asterope_tracker_scrub(tracker) };
+    let instructions = ticks() as f64 * per_tick;
+    writeln!(
+        out,
+        "scrub of {} bytes of tables: {}, instructions: {instructions:.0}",
+        CATALOG.len() + INDEX.len(),
+        if status == AsteropeStatus::Ok { "clean" } else { "changed" }
+    )?;
+    Ok(all_equal && status == AsteropeStatus::Ok)
+}
+
+#[cfg(feature = "heap")]
 fn run() -> Result<bool, fmt::Error> {
     let mut out = Console;
     restart_clock();
@@ -270,6 +418,13 @@ fn run() -> Result<bool, fmt::Error> {
         "heap after start-up: {} bytes",
         HEAP.floor.load(Ordering::Relaxed)
     )?;
+
+    #[cfg(feature = "stages")]
+    {
+        stages(&mut out, &tracker, per_tick)?;
+        HEAP.used
+            .store(HEAP.floor.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
 
     let mut all_equal = true;
     for (index, expected) in EXPECTED.iter().enumerate() {
@@ -303,6 +458,73 @@ fn run() -> Result<bool, fmt::Error> {
         )?;
     }
     Ok(all_equal)
+}
+
+/// Instructions of the parts of one frame: the background mesh, the
+/// segmentation into blobs, the centroids, and the search for the attitude.
+#[cfg(feature = "stages")]
+fn stages(out: &mut Console, tracker: &StarTracker, per_tick: f64) -> fmt::Result {
+    use asterope_core::detect::{background_in, detect_in, DetectConfig, Frame};
+    use asterope_core::scratch::Scratch;
+
+    let Ok(image) = Frame::new(WIDTH as u32, HEIGHT as u32, frame(0)) else {
+        return Ok(());
+    };
+    let settings = tracker.solver().detect;
+    let mut scratch = Scratch::growing();
+    let mut time = |work: &mut dyn FnMut(&mut Scratch)| {
+        restart_clock();
+        work(&mut scratch);
+        ticks() as f64 * per_tick
+    };
+    // Twice, so that the second run finds its memory already there.
+    for _ in 0..2 {
+        let mesh = time(&mut |s| {
+            let _ = background_in(&image, &settings, s);
+        });
+        // No blob is bright enough to be measured: the mesh and the
+        // segmentation alone.
+        let blind = DetectConfig {
+            peak_sigma: 1e30,
+            ..settings
+        };
+        let segmented = time(&mut |s| {
+            let _ = detect_in(&image, &blind, s);
+        });
+        let detected = time(&mut |s| {
+            let _ = detect_in(&image, &settings, s);
+        });
+        let solved = time(&mut |s| {
+            let _ = tracker.solve_in(frame(0), s);
+        });
+        writeln!(
+            out,
+            "stages: mesh {mesh:.0}, segmentation {:.0}, centroids {:.0}, identification {:.0}",
+            segmented - mesh,
+            detected - segmented,
+            solved - detected
+        )?;
+    }
+
+    // The same search with the catalog read where it lies instead of
+    // decoded: what working each star out on the way costs.
+    let placed = Camera::from_fov(WIDTH as u32, HEIGHT as u32, 14.0 * DEG)
+        .and_then(|camera| StarTracker::in_place(camera, CATALOG, INDEX));
+    if let Ok(placed) = placed {
+        let settings = placed.solver().detect;
+        let detected = time(&mut |s| {
+            let _ = detect_in(&image, &settings, s);
+        });
+        let solved = time(&mut |s| {
+            let _ = placed.solve_in(frame(0), s);
+        });
+        writeln!(
+            out,
+            "identification with the catalog read in place: {:.0}",
+            solved - detected
+        )?;
+    }
+    Ok(())
 }
 
 /// Where the processor starts: enable the floating-point unit, set up the
@@ -346,6 +568,8 @@ fn main() -> ! {
     }
 }
 
+// Without the heap the C library is linked, and it brings the handler.
+#[cfg(feature = "heap")]
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
     semihost(0x04, c"panic\n".as_ptr() as usize);

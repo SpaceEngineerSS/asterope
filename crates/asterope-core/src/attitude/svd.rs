@@ -54,12 +54,23 @@ pub fn svd_method(observations: &[Observation]) -> Result<Quat, AsteropeError> {
         }
     }
 
+    // Largest column first, equal ones in their own order: an insertion
+    // sort, which needs no memory beside the three places.
     let mut order = [0usize, 1, 2];
-    order.sort_by(|a, b| {
-        let na = g.get(*a).map_or(0.0, |c| c.norm_squared());
-        let nb = g.get(*b).map_or(0.0, |c| c.norm_squared());
-        nb.total_cmp(&na)
-    });
+    let size = |i: Option<&usize>| {
+        i.and_then(|i| g.get(*i))
+            .map_or(0.0, |c: &Vec3| c.norm_squared())
+    };
+    for end in 1..order.len() {
+        let mut place = end;
+        while place > 0
+            && size(order.get(place)).total_cmp(&size(order.get(place - 1)))
+                == core::cmp::Ordering::Greater
+        {
+            order.swap(place - 1, place);
+            place -= 1;
+        }
+    }
     let [first, second, _] = order;
     let column = |set: &[Vec3; 3], i: usize| set.get(i).copied().unwrap_or(Vec3::ZERO);
     let u1 = column(&g, first)
