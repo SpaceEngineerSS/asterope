@@ -1,4 +1,4 @@
-import { focalLength35mm, fovFromFocal35mm } from './exif';
+import { fovAcrossLongSide, readExif, swapsSides, upright } from './exif';
 
 export interface DecodedImage {
   width: number;
@@ -102,14 +102,22 @@ export async function decodeRaster(file: Blob, bytes: ArrayBuffer): Promise<Deco
     }
     context.drawImage(bitmap, 0, 0);
     const data = context.getImageData(0, 0, bitmap.width, bitmap.height);
-    const binning = binningFor(bitmap.width, bitmap.height);
-    const focal = focalLength35mm(bytes);
+    const exif = readExif(bytes);
+    // A browser that was asked to turn the image and did not gives it as
+    // stored: wider than tall where the orientation says it lies on its side.
+    const stored = exif?.pixelWidth === bitmap.width && exif.pixelHeight === bitmap.height && bitmap.width !== bitmap.height;
+    const orientation = exif?.orientation ?? 1;
+    const turned =
+      stored && swapsSides(orientation)
+        ? upright(data.data, bitmap.width, bitmap.height, orientation, 4)
+        : { pixels: data.data, width: bitmap.width, height: bitmap.height };
+    const binning = binningFor(turned.width, turned.height);
     return {
-      width: Math.floor(bitmap.width / binning),
-      height: Math.floor(bitmap.height / binning),
-      pixels: luminance16(data.data, bitmap.width, bitmap.height, binning),
+      width: Math.floor(turned.width / binning),
+      height: Math.floor(turned.height / binning),
+      pixels: luminance16(turned.pixels, turned.width, turned.height, binning),
       binning,
-      exifFovDeg: focal === null ? null : fovFromFocal35mm(focal),
+      exifFovDeg: fovAcrossLongSide(exif),
     };
   } finally {
     bitmap.close();

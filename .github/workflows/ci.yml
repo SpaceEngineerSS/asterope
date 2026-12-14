@@ -144,6 +144,8 @@ jobs:
       - run: npm run wasm
       - run: npm run typecheck
       - run: npm run lint
+      - name: Text colours stand 4.5 to 1 against their grounds
+        run: npm run contrast
       - name: Unit tests, including native/WebAssembly parity
         run: npm test
       - run: npm run build

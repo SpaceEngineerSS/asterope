@@ -70,7 +70,7 @@ export function Manual() {
           <dt>Core</dt>
           <dd>
             A Rust library without operating-system dependencies: frame in, attitude out. This is the part that would
-            fly. Linked for a Cortex-M7 it takes 64 kB of code and 702 kB of star data.
+            fly. Linked for a Cortex-M7 it takes 72 kB of code and 704 kB of star data.
           </dd>
           <dt>Simulator</dt>
           <dd>
@@ -129,9 +129,23 @@ export function Manual() {
           </dd>
           <dt>The orbit</dt>
           <dd>
-            The Mission bench carries the camera round a circular orbit and shows when the Sun, the Earth or the Moon
-            comes too close to the boresight. The orbit and the positions of those bodies are simple models, good for
-            asking how much of an orbit is usable.
+            The Mission bench carries the camera round a circular orbit, or the orbit of a two-line element set, and
+            shows when the Sun, the Earth or the Moon comes too close to the boresight. It can follow up to four heads
+            on one body and show when none of them is clear. The orbit and the positions of those bodies are simple
+            models, good for asking how much of an orbit is usable.
+          </dd>
+          <dt>What crosses the field</dt>
+          <dd>
+            A satellite that crosses the field during the exposure leaves a streak. Given the exposure time, the Image
+            bench measures the streaks of a solved frame, leaves out star trails, planets and particle tracks, and
+            marks what is left in cyan with the sky position of each end. One frame does not say which end came first.
+            With the time of the exposure it writes the positions as a tracking data message and as IOD lines.
+          </dd>
+          <dt>A deeper catalog</dt>
+          <dd>
+            The engine carries the Hipparcos stars to magnitude 6.5, enough down to a field of about 8 degrees. The
+            control beside the star count fetches those to magnitude 8, a megabyte, for narrower fields. The
+            validation suites keep to the built-in catalog, so their numbers stay those of the command line.
           </dd>
         </dl>
       </section>

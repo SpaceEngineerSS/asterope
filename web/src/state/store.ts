@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 import { EngineClient, LatestWins } from '../engine/client';
 import type { JobResponse } from '../engine/client';
-import type { Job } from '../engine/protocol';
+import type { Job, StreakOptions } from '../engine/protocol';
 import type {
   CameraSpec,
   CentroidRow,
@@ -17,6 +17,7 @@ import type {
 } from '../engine/types';
 import { decodeRaster, fromFits, isFits } from '../image/decode';
 import { mirrorRows } from '../lib/mirror';
+import { julianDateUtc } from '../lib/time';
 import { decodeShare, encodeShare } from '../lib/share';
 import type { SharedBench } from '../lib/share';
 import type { Stretch } from '../lib/stretch';
@@ -35,7 +36,24 @@ export interface OverlayOptions {
   catalog: boolean;
   graticule: boolean;
   reticle: boolean;
+  /** Stick figures of the constellations. */
+  constellations: boolean;
+  /** Messier objects. */
+  deepSky: boolean;
+  /** What moved against the stars, when the frame was measured for it. */
+  objects: boolean;
   residualScale: number;
+}
+
+/** The star catalog the benches solve with. */
+export interface CatalogState {
+  /** `builtin` is the one in the engine; `deep` is fetched. */
+  which: 'builtin' | 'deep';
+  /** Magnitude of its faintest star. */
+  limit: number;
+  loading: boolean;
+  /** Why the deeper catalog is not in use, when it was asked for. */
+  problem: string | null;
 }
 
 export interface SyntheticState {
@@ -92,6 +110,16 @@ export interface ImageState {
   /** The image is flipped left to right before it is solved and shown. */
   mirrored: boolean;
   progress: SearchProgress | null;
+  streaks: StreakSetup;
+}
+
+/** Whether, and with what, the streaks of the image are measured. */
+export interface StreakSetup {
+  measure: boolean;
+  /** Exposure, seconds. */
+  exposure: number;
+  /** Middle of the exposure, UTC, as `YYYY-MM-DDThh:mm:ss`; empty when not known. */
+  time: string;
 }
 
 /**
@@ -119,6 +147,8 @@ export interface LisRun {
   startedAt: number;
   elapsedMs: number;
   error: string | null;
+  /** Bench that took the engine and so ended the run early, if one did. */
+  interruptedBy: Tab | null;
 }
 
 export interface ValidationState {
@@ -137,12 +167,15 @@ export interface StressRun {
   steps: StressStep[];
   total: number;
   error: string | null;
+  /** Bench that took the engine and so ended the run early, if one did. */
+  interruptedBy: Tab | null;
 }
 
 export interface AppState {
   ready: boolean;
   fatal: string | null;
   catalogSize: number;
+  catalog: CatalogState;
   tab: Tab;
   overlay: Record<Bench, OverlayOptions>;
   stretch: Stretch;
@@ -223,6 +256,7 @@ let state: AppState = {
   ready: false,
   fatal: null,
   catalogSize: 0,
+  catalog: { which: 'builtin', limit: 6.5, loading: false, problem: null },
   tab: 'synthetic',
   overlay: {
     synthetic: {
@@ -235,6 +269,9 @@ let state: AppState = {
       catalog: false,
       graticule: true,
       reticle: true,
+      constellations: false,
+      deepSky: false,
+      objects: true,
       residualScale: 50,
     },
     // A photograph holds thousands of rejected blobs and pixel-scale residuals.
@@ -248,6 +285,9 @@ let state: AppState = {
       catalog: false,
       graticule: true,
       reticle: false,
+      constellations: false,
+      deepSky: false,
+      objects: true,
       residualScale: 5,
     },
     video: {
@@ -260,6 +300,9 @@ let state: AppState = {
       catalog: false,
       graticule: true,
       reticle: true,
+      constellations: false,
+      deepSky: false,
+      objects: true,
       residualScale: 5,
     },
   },
@@ -300,6 +343,7 @@ let state: AppState = {
     unknownFov: false,
     mirrored: false,
     progress: null,
+    streaks: { measure: false, exposure: 0.1, time: '' },
   },
   validation: {
     centroid: { running: false, rows: [], total: 0, error: null },
@@ -313,8 +357,9 @@ let state: AppState = {
       startedAt: 0,
       elapsedMs: 0,
       error: null,
+      interruptedBy: null,
     },
-    stress: { running: false, jobId: null, parameter: 0, trialsPerStep: 100, steps: [], total: 10, error: null },
+    stress: { running: false, jobId: null, parameter: 0, trialsPerStep: 100, steps: [], total: 10, error: null, interruptedBy: null },
   },
 };
 
@@ -356,9 +401,33 @@ let engineHolds: Tab | null = null;
 
 /** The shared engine, for a bench that is about to load its own frame into it. */
 export function claimEngine(tab: Tab): EngineClient {
-  stopValidationRuns();
+  stopValidationRuns(tab);
   engineHolds = tab;
   return client;
+}
+
+/** The shared engine, to cancel a job on it without taking it from anyone. */
+export function mainEngine(): EngineClient {
+  return client;
+}
+
+let side: EngineClient | null = null;
+/** The bytes of the deeper catalog while it is in use, for an engine started later. */
+let deepCatalogBytes: ArrayBuffer | null = null;
+
+/**
+ * A second engine for work that only reads the catalog: a design prediction,
+ * a walk round an orbit. It answers while the first is busy with a suite,
+ * which therefore does not have to be stopped for it.
+ */
+export function sideEngine(): EngineClient {
+  if (side === null) {
+    side = new EngineClient(currentEpochYear());
+    if (deepCatalogBytes) {
+      side.submit({ kind: 'catalog', bytes: deepCatalogBytes.slice(0) }, () => undefined);
+    }
+  }
+  return side;
 }
 
 const syntheticChannel = new LatestWins(
@@ -463,7 +532,7 @@ export function startSequence(record = false): void {
   if (!state.ready) {
     return;
   }
-  stopValidationRuns();
+  stopValidationRuns('synthetic');
   if (record) {
     try {
       recorder = new FrameRecorder(state.synthetic.camera.width, state.synthetic.camera.height);
@@ -549,9 +618,23 @@ const imageChannel = new LatestWins(
   },
 );
 
-function stopValidationRuns(): void {
+/**
+ * Ends the running suites. `by` names the bench whose work needs the engine;
+ * the suite then says so instead of simply stopping short.
+ */
+function stopValidationRuns(by: Tab | null = null): void {
+  const { lis, stress } = state.validation;
+  if (by !== null && (lis.running || stress.running)) {
+    update((s) => ({
+      ...s,
+      validation: {
+        ...s.validation,
+        lis: lis.running ? { ...s.validation.lis, interruptedBy: by } : s.validation.lis,
+        stress: stress.running ? { ...s.validation.stress, interruptedBy: by } : s.validation.stress,
+      },
+    }));
+  }
   cancelLisJobs();
-  const stress = state.validation.stress;
   if (stress.running && stress.jobId !== null) {
     client.cancel(stress.jobId);
   }
@@ -562,7 +645,7 @@ function requestSynthetic(): void {
   if (!state.ready || state.synthetic.sequence.running) {
     return;
   }
-  stopValidationRuns();
+  stopValidationRuns('synthetic');
   const { camera, pointing, sensor, solver, seed } = state.synthetic;
   update((s) => ({ ...s, synthetic: { ...s.synthetic, busy: true, replay: null } }));
   syntheticChannel.push({ kind: 'synthetic', camera, pointing, sensor, solver, seed });
@@ -573,13 +656,32 @@ function requestImage(freshPixels?: Uint16Array): void {
   if (!state.ready || (frame === null && !freshPixels)) {
     return;
   }
-  stopValidationRuns();
+  stopValidationRuns('image');
   const pixels = freshPixels ?? (engineHolds === 'image' ? undefined : frame?.pixels.slice());
   update((s) => ({ ...s, image: { ...s.image, busy: true, progress: null } }));
-  const job: Job = pixels
-    ? { kind: 'image', camera, solver, unknownFov, pixels }
-    : { kind: 'image', camera, solver, unknownFov };
+  const streaks = streakOptions(state.image.streaks);
+  const job: Job = {
+    kind: 'image',
+    camera,
+    solver,
+    unknownFov,
+    ...(pixels ? { pixels } : {}),
+    ...(streaks ? { streaks } : {}),
+  };
   imageChannel.push(job);
+}
+
+function streakOptions(setup: StreakSetup): StreakOptions | null {
+  if (!setup.measure || !(setup.exposure > 0)) {
+    return null;
+  }
+  return { exposure: setup.exposure, jdUtc: julianDateUtc(setup.time) };
+}
+
+/** Turns the measurement of streaks on or off, or changes what it is given. */
+export function setStreaks(patch: Partial<StreakSetup>): void {
+  update((s) => ({ ...s, image: { ...s.image, streaks: { ...s.image.streaks, ...patch } } }));
+  requestImage();
 }
 
 export function setUnknownFov(unknownFov: boolean): void {
@@ -635,6 +737,7 @@ void client.ready.then(
       ...s,
       ready: true,
       catalogSize: defaults.catalogSize,
+      catalog: { ...s.catalog, limit: defaults.catalogLimit },
       synthetic: { ...s.synthetic, sensor: defaults.sensor, solver: defaults.solver },
       image: {
         ...s.image,
@@ -782,7 +885,11 @@ export async function loadImageFile(file: File): Promise<void> {
     const longSide = Math.max(decoded.width, decoded.height);
     update((s) => {
       const fovLong = decoded.exifFovDeg ?? null;
-      const fovDeg = fovLong === null ? s.image.camera.fovDeg : (fovLong * decoded.width) / longSide;
+      // The field across the width from the one across the long side: tangents scale, angles do not.
+      const fovDeg =
+        fovLong === null
+          ? s.image.camera.fovDeg
+          : (2 * Math.atan((Math.tan((fovLong * Math.PI) / 360) * decoded.width) / longSide) * 180) / Math.PI;
       return {
         ...s,
         image: withAutoTolerance({
@@ -1008,13 +1115,85 @@ export function runLisSuite(): void {
     ...s,
     validation: {
       ...s.validation,
-      lis: { ...s.validation.lis, running: true, jobId: null, outcomes: [], startedAt: performance.now(), elapsedMs: 0, error: null },
+      lis: {
+        ...s.validation.lis,
+        running: true,
+        jobId: null,
+        outcomes: [],
+        startedAt: performance.now(),
+        elapsedMs: 0,
+        error: null,
+        interruptedBy: null,
+      },
     },
   }));
 }
 
 export function cancelLisSuite(): void {
   stopValidationRuns();
+}
+
+/** The deeper catalog the workbench can fetch: Hipparcos to V 8. */
+const DEEP_CATALOG = 'catalogs/hip80.astc';
+
+function setEngineCatalog(bytes: ArrayBuffer | null): Promise<{ size: number; limit: number }> {
+  return new Promise((resolve, reject) => {
+    claimEngine(state.tab).submit({ kind: 'catalog', bytes }, (response) => {
+      if (response.type === 'catalog') {
+        resolve(response);
+      } else if (response.type === 'error') {
+        reject(new Error(response.message));
+      }
+    });
+  });
+}
+
+/** Solves the frames the benches hold again, with the catalog now in the engine. */
+function resolveAfterCatalog(): void {
+  engineHolds = null;
+  requestSynthetic();
+  requestImage();
+}
+
+/**
+ * Fetches the catalog to V 8 and gives it to the engine. When it cannot be
+ * had the built-in one stays in use and the masthead says why.
+ */
+export async function loadDeepCatalog(deep: boolean): Promise<void> {
+  if (!state.ready || state.catalog.loading || deep === (state.catalog.which === 'deep')) {
+    return;
+  }
+  stopSequence();
+  update((s) => ({ ...s, catalog: { ...s.catalog, loading: true, problem: null } }));
+  try {
+    let bytes: ArrayBuffer | null = null;
+    if (deep) {
+      const response = await fetch(`${import.meta.env.BASE_URL}${DEEP_CATALOG}`);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      bytes = await response.arrayBuffer();
+    }
+    const { size, limit } = await setEngineCatalog(bytes ? bytes.slice(0) : null);
+    deepCatalogBytes = bytes;
+    side?.submit({ kind: 'catalog', bytes: bytes ? bytes.slice(0) : null }, () => undefined);
+    update((s) => ({
+      ...s,
+      catalogSize: size,
+      catalog: { which: deep ? 'deep' : 'builtin', limit, loading: false, problem: null },
+    }));
+    resolveAfterCatalog();
+  } catch (error) {
+    // The engine keeps the catalog it had: a file that does not parse changes nothing in it.
+    update((s) => ({
+      ...s,
+      catalog: {
+        ...s.catalog,
+        loading: false,
+        problem: `The V 8 catalog could not be loaded (${describe(error)}); the built-in V ${s.catalog.limit.toFixed(1)} catalog stays in use.`,
+      },
+    }));
+  }
 }
 
 export function setStressOptions(patch: Partial<Pick<StressRun, 'parameter' | 'trialsPerStep'>>): void {
@@ -1063,7 +1242,10 @@ export function runStressSuite(): void {
   );
   update((s) => ({
     ...s,
-    validation: { ...s.validation, stress: { ...s.validation.stress, running: true, jobId, steps: [], error: null } },
+    validation: {
+      ...s.validation,
+      stress: { ...s.validation.stress, running: true, jobId, steps: [], error: null, interruptedBy: null },
+    },
   }));
 }
 
@@ -1073,7 +1255,7 @@ export function cancelStressSuite(): void {
 
 /** Opens one Monte Carlo trial on the synthetic bench. */
 export function replayTrial(trial: number): void {
-  stopValidationRuns();
+  stopValidationRuns('synthetic');
   const { masterSeed } = state.validation.lis;
   update((s) => ({
     ...s,

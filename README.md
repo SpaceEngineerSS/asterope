@@ -46,7 +46,9 @@ under a TypeScript and React interface. Nothing leaves the browser.
   tracker acquire and follow, and records the frames as video.
 - **Image.** *Which stars are in this photograph, and where was the camera
   pointing?* PNG, JPEG or FITS; the field of view can be entered, read from
-  EXIF, or searched.
+  EXIF, or searched. Given the exposure time it also marks what crossed
+  the field against the stars, and writes it as a tracking data message
+  and IOD lines.
 - **Video.** *How does the pointing change over this video, and where is the
   lock lost?* A file or a live camera, solved frame by frame with the
   tracker; a timeline of right ascension, declination, roll and rate; the
@@ -57,14 +59,20 @@ under a TypeScript and React interface. Nothing leaves the browser.
   stars trail, from focal length, aperture, pixel size and noise. One button
   simulates the design and puts the measurement next to the prediction.
 - **Mission.** *Over an orbit, how much of the time can this camera see
-  stars, and what blinds it the rest?* A circular orbit, a mounting and
-  exclusion angles for the Sun, the Earth's limb and the Moon; the angles
-  over time, the path on the sky, the longest stretch without stars. Any
-  moment opens on the Synthetic bench.
+  stars, and what blinds it the rest?* A circular orbit or a two-line
+  element set, a mounting and exclusion angles for the Sun, the Earth's
+  limb and the Moon; the angles over time, the path on the sky, the longest
+  stretch without stars. Up to four heads on one body, and when none of
+  them is clear. Any moment opens on the Synthetic bench.
 - **Validation.** *Do the numbers this application reports hold up, and
   where does the solver break?* Three test suites and stress sweeps, in the
   browser and on the command line with identical results.
 - **Manual.** What a star tracker does, how each step works, the terms.
+
+Every frame can be saved as JSON, CSV, FITS, world-coordinate keywords, or
+a picture with the layers that are on: matched stars, the catalog, the
+grid, constellation figures, Messier objects. The catalog to V 8 is fetched
+on request for narrow fields; nothing else leaves or enters the browser.
 
 ![Design bench: sky coverage of a 7 degree lens](docs/images/design.png)
 
@@ -246,7 +254,7 @@ cd examples/emulated && cargo build --release && node run.mjs   # needs qemu-sys
 cd crates/asterope-py && maturin develop --release && pytest
 
 cd web
-npm run typecheck && npm run lint && npm test && npm run build
+npm run typecheck && npm run lint && npm run contrast && npm test && npm run build
 npx playwright install chromium firefox webkit && npm run e2e
 npx playwright test --project chromium           # one engine; PW_CHANNEL=msedge uses an installed Edge
 ```
@@ -288,8 +296,8 @@ entry point and expect error values, never a panic.
 - The pattern table in the workbench and in the search for an unknown
   field of view, and on a real narrow-field frame.
 - A real video and real tracker frames with motion in the test set.
-- Streaks in the workbench, a real frame of a satellite with a known
-  orbit, and an end flagged when a star lies on it.
+- A real frame of a satellite with a known orbit, and an end of a streak
+  flagged when a star lies on it.
 - Frames and timing from hardware: a detector, a microcontroller.
 - The deep-space half of SGP4, and heads and orbits in the command line,
   the C and Python interfaces and the workbench.

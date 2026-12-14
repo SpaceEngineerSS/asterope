@@ -259,6 +259,7 @@ export function VideoBench({ state }: { state: AppState }) {
         onStop={stopVideo}
         exportName={baseName}
         path={path}
+        annotation={{ overlay: state.overlay.video, stretch: state.stretch, distortion: camera.distortion }}
       />
       <Timeline
         samples={samples}

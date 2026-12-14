@@ -5,11 +5,12 @@
   --hairline: #262a29;
   --hairline-strong: #3a403e;
   --text: #c8cdc7;
-  --text-dim: #7f8884;
-  --text-faint: #565e5b;
+  --text-dim: #939c98;
+  --text-faint: #7c8581;
   --lock: #7bd88f;
   --warn: #e0a030;
-  --fault: #c8553d;
+  --fault: #dc674e;
+  --object: #5fd3e0;
   --sans: 'IBM Plex Sans', system-ui, sans-serif;
   --mono: 'IBM Plex Mono', ui-monospace, 'Cascadia Mono', monospace;
   --left: 272px;
@@ -316,6 +317,9 @@ select {
 }
 
 .toggle {
+  /* Holds the hidden checkbox, which would otherwise be placed against the
+     page and let a click on it scroll the page away. */
+  position: relative;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -491,6 +495,8 @@ select {
 
 .sensor {
   display: grid;
+  /* One column that may shrink: the bar under the frame must not widen it. */
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) 28px;
   min-width: 0;
   min-height: 0;
@@ -537,6 +543,9 @@ select {
   padding: 0 10px;
   border-top: 1px solid var(--hairline);
   background: var(--panel);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .sensor__tools {
@@ -1519,4 +1528,98 @@ select {
     display: block;
     overflow-x: auto;
   }
+}
+
+/* The catalog in use, and the way to the deeper one. */
+.masthead__switch {
+  margin-left: 12px;
+  font: 400 11px/1 var(--mono);
+}
+
+.masthead__switch:disabled {
+  color: var(--text-dim);
+  text-decoration: none;
+  cursor: default;
+}
+
+.notice--bar {
+  position: fixed;
+  top: 46px;
+  right: 12px;
+  z-index: 5;
+  max-width: 440px;
+  border: 1px solid var(--hairline-strong);
+  border-left: 2px solid var(--warn);
+  background: var(--panel);
+}
+
+.field--wide {
+  grid-template-columns: minmax(0, 1fr) 164px;
+}
+
+.field__input input[aria-invalid='true'] {
+  color: var(--warn);
+}
+
+/* What moved against the stars. */
+.rso .export {
+  padding: 8px 0 0;
+  border-bottom: 0;
+}
+
+.data--rso th[scope='row'] {
+  color: var(--object);
+}
+
+.data--rso td,
+.data--rso th {
+  text-align: right;
+}
+
+.data--rso th:first-child {
+  text-align: left;
+}
+
+.textarea {
+  display: block;
+}
+
+.textarea span {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.textarea textarea {
+  display: block;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--hairline);
+  background: var(--ground);
+  color: var(--text);
+  font: 400 10px/1.4 var(--mono);
+  white-space: pre;
+  resize: vertical;
+}
+
+.textarea textarea:focus-visible {
+  outline: 0;
+  border-color: var(--hairline-strong);
+}
+
+.textarea textarea[aria-invalid='true'] {
+  border-color: var(--warn);
+}
+
+.head + .head {
+  margin-top: 6px;
+}
+
+.strip--summary {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-top: 0;
+  border-bottom: 1px solid var(--hairline);
 }

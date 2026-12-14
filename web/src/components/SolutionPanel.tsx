@@ -2,6 +2,8 @@ import { useMemo } from 'react';
 
 import { STAR_NAMES } from '../data/star-names';
 import { ExportBar } from './ExportBar';
+import type { Annotation } from './ExportBar';
+import { RsoPanel } from './RsoPanel';
 import { SkyLocator } from './SkyLocator';
 import type { FrameResult, Pointing, SearchProgress } from '../engine/types';
 import {
@@ -30,6 +32,8 @@ interface Props {
   shareLink?: () => string;
   /** Boresight track of a video, drawn on the sky locator. */
   path?: readonly Pointing[];
+  /** The layers and stretch on screen, for the picture of the frame. */
+  annotation?: Annotation;
 }
 
 const FALSE_LOCK_ARCSEC = 360;
@@ -75,6 +79,7 @@ export function SolutionPanel({
   exportName,
   shareLink,
   path,
+  annotation,
 }: Props) {
   const { status, text: statusText } = statusOf(frame);
   const attitude = frame?.solve.attitude ?? null;
@@ -136,7 +141,8 @@ export function SolutionPanel({
         </div>
       ) : null}
       {!busy && frame?.stopped ? <p className="notice">Search stopped before it finished.</p> : null}
-      <ExportBar frame={frame} name={exportName} {...(shareLink ? { shareLink } : {})} />
+      <ExportBar frame={frame} name={exportName} {...(shareLink ? { shareLink } : {})} {...(annotation ? { annotation } : {})} />
+      {frame?.rso ? <RsoPanel rso={frame.rso} name={exportName} /> : null}
 
       <section className="group">
         <header className="group__head">

@@ -1,9 +1,10 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useId, useMemo } from 'react';
 
 import { NumberField, Section } from '../components/controls';
 import { MissionAngles, MissionTrack } from '../components/MissionChart';
 import { fixed, percent } from '../lib/format';
-import { missionSpec } from '../lib/mission';
+import { MAX_HEADS, elementSet, missionSpec } from '../lib/mission';
+import type { HeadSetup } from '../lib/mission';
 import {
   evaluateMission,
   openSelectedOnSyntheticBench,
@@ -36,6 +37,11 @@ export function MissionBench({ state }: { state: AppState }) {
   }, [state.ready]);
 
   const dash = fixed(NaN, 1);
+  const elements = useMemo(() => elementSet(setup.tle), [setup.tle]);
+  const tleId = useId();
+  const setHead = (index: number, patch: Partial<HeadSetup>) => {
+    setMission({ heads: setup.heads.map((head, i) => (i === index ? { ...head, ...patch } : head)) });
+  };
   const clear = report ? 1 - report.blindedBySun - report.blindedByEarth - report.blindedByMoon : NaN;
   const sample = selected === null ? undefined : report?.samples[selected];
 
@@ -43,6 +49,25 @@ export function MissionBench({ state }: { state: AppState }) {
     <div className="bench bench--design">
       <aside className="panel panel--left">
         <Section title="Orbit" aside={report ? `${fixed(report.periodSeconds / 60, 1)} min` : 'circular'}>
+          <label className="textarea" htmlFor={tleId}>
+            <span>Two-line element set</span>
+            <textarea
+              id={tleId}
+              rows={3}
+              spellCheck={false}
+              value={setup.tle}
+              placeholder={'paste two lines to follow that orbit'}
+              aria-invalid={setup.tle.trim() !== '' && elements === null}
+              onChange={(event) => { setMission({ tle: event.currentTarget.value }); }}
+            />
+          </label>
+          <p className="hint">
+            {elements
+              ? 'Followed with SGP4 from the date below; altitude, inclination and node are not used.'
+              : setup.tle.trim() !== ''
+                ? 'These are not the two lines of an element set; the circular orbit below is used.'
+                : 'Without one, a circular orbit:'}
+          </p>
           <NumberField label="Altitude" value={setup.altitudeKm} min={200} max={36000} step={10} digits={0} unit="km" slider log
             onChange={(altitudeKm) => { setMission({ altitudeKm }); }} />
           <NumberField label="Inclination" value={setup.inclinationDeg} min={0} max={180} step={0.5} digits={1} unit={'°'} slider
@@ -73,6 +98,29 @@ export function MissionBench({ state }: { state: AppState }) {
             onChange={(tumbleDeg) => { setMission({ tumbleDeg }); }} />
         </Section>
 
+        <Section title="Further heads" aside={`${setup.heads.length + 1} on the body`}>
+          {setup.heads.map((head, index) => (
+            // Heads are told apart by their place in the list.
+            <div className="head" key={index}>
+              <NumberField label={`Head ${index + 2} tilt`} value={head.tiltDeg} min={0} max={180} step={1} digits={0} unit={'°'} slider
+                onChange={(tiltDeg) => { setHead(index, { tiltDeg }); }} />
+              <NumberField label={`Head ${index + 2} toward`} value={head.azimuthDeg} min={0} max={360} step={5} digits={0} unit={'°'} wrap slider
+                onChange={(azimuthDeg) => { setHead(index, { azimuthDeg }); }} />
+            </div>
+          ))}
+          <div className="actions">
+            <button type="button" className="button" disabled={setup.heads.length >= MAX_HEADS - 1}
+              onClick={() => { setMission({ heads: [...setup.heads, { tiltDeg: 90, azimuthDeg: 90 }] }); }}>
+              Add a head
+            </button>
+            <button type="button" className="button" disabled={setup.heads.length === 0}
+              onClick={() => { setMission({ heads: setup.heads.slice(0, -1) }); }}>
+              Remove
+            </button>
+          </div>
+          <p className="hint">Heads are fixed to one body and pointed in the orbit&rsquo;s frame as the first is. The angles and the figures on the right are the first head&rsquo;s.</p>
+        </Section>
+
         <Section title="Keep clear of" aside="from the boresight">
           <NumberField label="Sun" value={setup.sunExclusionDeg} min={0} max={90} step={1} digits={0} unit={'°'} slider
             onChange={(sunExclusionDeg) => { setMission({ sunExclusionDeg }); }} />
@@ -91,6 +139,7 @@ export function MissionBench({ state }: { state: AppState }) {
         <Section title="Assumptions">
           <ul className="notes">
             <li>The orbit is a circle whose plane turns at the rate the Earth&rsquo;s oblateness gives it. It shows how much of an orbit is usable, not where a spacecraft is.</li>
+            <li>An element set is followed with SGP4, for near-Earth orbits only: a period of 225 minutes or more is refused. It is as good as the set is fresh.</li>
             <li>The Sun, the Moon and the planets come from low-precision series, good to a few tenths of a degree.</li>
             <li>A body inside its angle blinds the camera completely and one outside does nothing. Real baffles let stray light in gradually.</li>
             <li>In the Earth&rsquo;s shadow, taken as a cylinder, the Sun blinds nothing.</li>
@@ -127,6 +176,12 @@ export function MissionBench({ state }: { state: AppState }) {
               <tr><th scope="row">Longest blind stretch</th><td>{fixed((report?.longestBlindSeconds ?? NaN) / 60, 1)}<span className="unit">min</span></td></tr>
               <tr><th scope="row">In the Earth&rsquo;s shadow</th><td>{report ? percent(report.inEclipse, 1) : dash}</td></tr>
               <tr><th scope="row">Body rate</th><td>{fixed(report?.bodyRateDeg ?? NaN, 3)}<span className="unit">{'°/s'}</span></td></tr>
+              {report && report.heads > 1 ? (
+                <>
+                  <tr><th scope="row">No head clear</th><td>{percent(report.noneClear, 1)}</td></tr>
+                  <tr><th scope="row">Longest stretch, no head clear</th><td>{fixed(report.longestNoneClearSeconds / 60, 1)}<span className="unit">min</span></td></tr>
+                </>
+              ) : null}
             </tbody>
           </table>
           {report && clear <= 0 ? (
@@ -164,12 +219,15 @@ export function MissionBench({ state }: { state: AppState }) {
       </aside>
 
       <div className="strip">
-        <Cell label="Period" value={report ? `${fixed(report.periodSeconds / 60, 1)} min` : dash} detail={`${fixed(setup.altitudeKm, 0)} km`} />
+        <Cell label="Period" value={report ? `${fixed(report.periodSeconds / 60, 1)} min` : dash} detail={elements ? 'element set' : `${fixed(setup.altitudeKm, 0)} km`} />
         <Cell label="Clear" value={report ? percent(clear, 1) : dash} detail="can see stars" />
         <Cell label="Sun" value={report ? percent(report.blindedBySun, 1) : dash} detail={`inside ${fixed(setup.sunExclusionDeg, 0)}°`} />
         <Cell label="Earth" value={report ? percent(report.blindedByEarth, 1) : dash} detail={`limb inside ${fixed(setup.earthLimbExclusionDeg, 0)}°`} />
         <Cell label="Moon" value={report ? percent(report.blindedByMoon, 1) : dash} detail={`inside ${fixed(setup.moonExclusionDeg, 0)}°`} />
         <Cell label="Longest gap" value={report ? `${fixed(report.longestBlindSeconds / 60, 1)} min` : dash} detail="without stars" />
+        {report && report.heads > 1 ? (
+          <Cell label="No head clear" value={percent(report.noneClear, 1)} detail={`of ${report.heads} heads`} />
+        ) : null}
         <Cell label="Shadow" value={report ? percent(report.inEclipse, 1) : dash} detail="of the span" />
       </div>
     </div>

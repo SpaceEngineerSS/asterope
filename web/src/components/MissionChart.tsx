@@ -10,10 +10,12 @@ interface Props {
   onSelect: (index: number) => void;
 }
 
-const INK = { sun: '#e0a030', earth: '#c8cdc7', moon: '#7f8884', lock: '#7bd88f', fault: '#c8553d', grid: '#262a29', rule: '#3a403e' };
+const INK = { sun: '#e0a030', earth: '#c8cdc7', moon: '#939c98', lock: '#7bd88f', fault: '#dc674e', grid: '#262a29', rule: '#3a403e' };
 const STATUS: Record<Blinder, string> = { none: INK.lock, sun: INK.sun, earth: INK.fault, moon: INK.moon };
 const FONT = '10px "IBM Plex Mono", ui-monospace, monospace';
 const MARGIN = { left: 38, right: 10, top: 8, bottom: 44 };
+/** Height a further head's row of the strip takes, pixels. */
+const HEAD_ROW = 10;
 
 function prepare(canvas: HTMLCanvasElement, context: CanvasRenderingContext2D): { width: number; height: number } {
   const ratio = window.devicePixelRatio || 1;
@@ -58,7 +60,9 @@ export function MissionAngles({ report, spec, selected, onSelect }: Props) {
   const ref = useCanvas(
     (canvas, context) => {
       const { width, height } = prepare(canvas, context);
-      const plot = { x: MARGIN.left, y: MARGIN.top, w: width - MARGIN.left - MARGIN.right, h: height - MARGIN.top - MARGIN.bottom };
+      // A row under the plot for each further head.
+      const rows = HEAD_ROW * ((report?.heads ?? 1) - 1);
+      const plot = { x: MARGIN.left, y: MARGIN.top, w: width - MARGIN.left - MARGIN.right, h: height - MARGIN.top - MARGIN.bottom - rows };
       const y = (angle: number) => plot.y + plot.h * (1 - Math.max(0, Math.min(180, angle)) / 180);
       context.font = FONT;
       context.lineWidth = 1;
@@ -123,18 +127,30 @@ export function MissionAngles({ report, spec, selected, onSelect }: Props) {
       samples.forEach((sample, index) => {
         context.fillStyle = STATUS[sample.blinder];
         context.fillRect(plot.x + index * step, strip, Math.ceil(step), 8);
+        sample.others.forEach((blinder, head) => {
+          context.fillStyle = STATUS[blinder];
+          context.fillRect(plot.x + index * step, strip + HEAD_ROW * (head + 1), Math.ceil(step), 8);
+        });
         if (sample.eclipse) {
           context.fillStyle = INK.rule;
-          context.fillRect(plot.x + index * step, strip + 11, Math.ceil(step), 3);
+          context.fillRect(plot.x + index * step, strip + rows + 11, Math.ceil(step), 3);
         }
       });
+      if (rows > 0) {
+        context.fillStyle = INK.moon;
+        context.textAlign = 'right';
+        context.textBaseline = 'middle';
+        for (let head = 0; head < (report?.heads ?? 1); head += 1) {
+          context.fillText(`H${head + 1}`, plot.x - 6, strip + HEAD_ROW * head + 4);
+        }
+      }
       context.fillStyle = INK.moon;
       context.textAlign = 'left';
       context.textBaseline = 'top';
       const minutes = span / 60;
       const tick = minutes > 400 ? 120 : minutes > 150 ? 60 : minutes > 60 ? 20 : 10;
       for (let minute = 0; minute <= minutes; minute += tick) {
-        context.fillText(`${minute} min`, x(minute * 60), strip + 20);
+        context.fillText(`${minute} min`, x(minute * 60), strip + rows + 20);
       }
       const picked = selected === null ? undefined : samples[selected];
       if (picked) {
@@ -142,7 +158,7 @@ export function MissionAngles({ report, spec, selected, onSelect }: Props) {
         context.strokeStyle = INK.earth;
         context.beginPath();
         context.moveTo(px, plot.y);
-        context.lineTo(px, strip + 14);
+        context.lineTo(px, strip + rows + 14);
         context.stroke();
       }
     },

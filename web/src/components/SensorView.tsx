@@ -51,6 +51,26 @@ const STRETCHES: readonly Stretch[] = ['linear', 'asinh', 'zscale'];
 const ROLL_DEG_PER_PIXEL = 0.2;
 const PICK_RADIUS_PX = 8;
 
+/** The picture in words, for a reader who cannot see the canvas. */
+export function describeFrame(frame: FrameResult | null): string {
+  if (!frame) {
+    return 'No frame.';
+  }
+  const attitude = frame.solve.attitude;
+  const parts = [`Frame of ${frame.width} by ${frame.height} pixels with ${frame.detect.detections.length} detections.`];
+  if (attitude) {
+    parts.push(
+      `Solved: right ascension ${fixed(attitude.pointing.raDeg, 2)}, declination ${fixed(attitude.pointing.decDeg, 2)}, roll ${fixed(attitude.pointing.rollDeg, 1)} degrees; ${attitude.matches.length} stars matched.`,
+    );
+  } else {
+    parts.push('Not solved.');
+  }
+  if (frame.rso) {
+    parts.push(`${frame.rso.objects.length} streak${frame.rso.objects.length === 1 ? '' : 's'} moved against the stars.`);
+  }
+  return parts.join(' ');
+}
+
 function fitView(frame: FrameResult, size: Size): View {
   const zoom = Math.min(size.width / frame.width, size.height / frame.height);
   return { centerX: (frame.width - 1) / 2, centerY: (frame.height - 1) / 2, zoom: zoom > 0 ? zoom : 1 };
@@ -258,6 +278,8 @@ export function SensorView({
       <div className="sensor__stage" ref={containerRef}>
         <canvas
           ref={canvasRef}
+          role="img"
+          aria-label={describeFrame(frame)}
           className={onSlew ? 'sensor__canvas sensor__canvas--slew' : 'sensor__canvas'}
           onPointerDown={onPointerDown}
           onPointerUp={onPointerUp}

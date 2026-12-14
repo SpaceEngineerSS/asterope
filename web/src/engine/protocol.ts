@@ -42,9 +42,25 @@ export interface TrialJob {
   disturbances: boolean;
 }
 
+/** Measure the streaks of a solved frame as well. */
+export interface StreakOptions {
+  /** Exposure, seconds. */
+  exposure: number;
+  /** Julian date (UTC) of the middle of the exposure; null when it is not known. */
+  jdUtc: number | null;
+}
+
+/** Replaces the star catalog of the engine. */
+export interface CatalogJob {
+  kind: 'catalog';
+  /** The bytes of an `.astc` file, or null for the built-in catalog. */
+  bytes: ArrayBuffer | null;
+}
+
 export interface ImageJob {
   kind: 'image';
   camera: CameraSpec;
+  streaks?: StreakOptions;
   /** Omitted to re-solve the frame already loaded in the engine. */
   pixels?: Uint16Array;
   solver: SolverParams;
@@ -137,7 +153,8 @@ export type Job =
   | StressJob
   | CentroidJob
   | WahbaJob
-  | FitsJob;
+  | FitsJob
+  | CatalogJob;
 
 export type Request =
   | { type: 'init'; epochYear: number }
@@ -146,6 +163,8 @@ export type Request =
 
 export interface EngineDefaults {
   catalogSize: number;
+  /** Magnitude of the faintest catalog star. */
+  catalogLimit: number;
   sensor: SensorParams;
   solver: SolverParams;
 }
@@ -168,4 +187,5 @@ export type Response =
   | { type: 'design'; id: number; report: DesignReport }
   | { type: 'mission'; id: number; report: MissionReport }
   | { type: 'fits'; id: number; width: number; height: number; pixels: Uint16Array }
+  | { type: 'catalog'; id: number; size: number; limit: number }
   | { type: 'error'; id: number; message: string };

@@ -1,7 +1,8 @@
 import { starLabel } from '../data/star-names';
+import { CONSTELLATION_LINES, MESSIER } from '../data/sky-layers';
 import type { FrameResult, Pointing, Quaternion } from '../engine/types';
-import { attitudeMatrix, graticule } from '../lib/sky';
-import type { Projection } from '../lib/sky';
+import { attitudeMatrix, directionFromRaDec, graticule, projectDirection } from '../lib/sky';
+import type { Mat3, Projection, Vec3 } from '../lib/sky';
 import type { OverlayOptions } from '../state/store';
 
 export interface Viewport {
@@ -17,11 +18,15 @@ export interface Viewport {
 export const COLORS = {
   match: '#7bd88f',
   unmatched: '#e0a030',
-  rejected: '#c8553d',
+  rejected: '#dc674e',
   catalog: '#7d8784',
   grid: 'rgba(200, 205, 199, 0.16)',
   reticle: 'rgba(200, 205, 199, 0.55)',
   label: '#c8cdc7',
+  /** What moved against the stars: the one colour that is not a star's. */
+  object: '#5fd3e0',
+  figure: 'rgba(200, 205, 199, 0.42)',
+  deepSky: '#a9b0ab',
 } as const;
 
 export function toScreen(view: Viewport, x: number, y: number): [number, number] {
@@ -101,6 +106,97 @@ function drawReticle(ctx: CanvasRenderingContext2D, view: Viewport, frame: Frame
   ring(ctx, crisp(x), crisp(y), 14);
 }
 
+/** Pieces a figure's line is drawn in, so that it bends as the lens bends it. */
+const FIGURE_PIECES = 6;
+
+function slerp(a: Vec3, b: Vec3, t: number): Vec3 {
+  const x = a[0] + (b[0] - a[0]) * t;
+  const y = a[1] + (b[1] - a[1]) * t;
+  const z = a[2] + (b[2] - a[2]) * t;
+  const norm = Math.hypot(x, y, z) || 1;
+  return [x / norm, y / norm, z / norm];
+}
+
+/** Whether a pixel is in the frame or within `margin` of it. */
+function near(frame: FrameResult, x: number, y: number, margin: number): boolean {
+  return x >= -margin && y >= -margin && x <= frame.width - 1 + margin && y <= frame.height - 1 + margin;
+}
+
+function drawConstellations(ctx: CanvasRenderingContext2D, view: Viewport, frame: FrameResult, a: Mat3, projection: Projection): void {
+  const boresight: Vec3 = [a[2][0], a[2][1], a[2][2]];
+  // Nothing farther from the boresight than the corner, and a little, can show.
+  const reach = Math.cos(Math.min(Math.PI, ((frame.index.fovXDeg + frame.index.fovYDeg) * Math.PI) / 180 / 1.2));
+  const margin = 0.25 * Math.max(frame.width, frame.height);
+  ctx.strokeStyle = COLORS.figure;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const [ra0, dec0, ra1, dec1] of CONSTELLATION_LINES) {
+    const from = directionFromRaDec(ra0, dec0);
+    const to = directionFromRaDec(ra1, dec1);
+    const facing = (d: Vec3) => d[0] * boresight[0] + d[1] * boresight[1] + d[2] * boresight[2];
+    if (facing(from) < reach && facing(to) < reach) {
+      continue;
+    }
+    let previous: [number, number] | null = null;
+    for (let piece = 0; piece <= FIGURE_PIECES; piece += 1) {
+      const at = projectDirection(a, slerp(from, to, piece / FIGURE_PIECES), projection);
+      const shown = at !== null && near(frame, at[0], at[1], margin) ? at : null;
+      if (shown && previous) {
+        const [x0, y0] = toScreen(view, previous[0], previous[1]);
+        const [x1, y1] = toScreen(view, shown[0], shown[1]);
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+      }
+      previous = shown;
+    }
+  }
+  ctx.stroke();
+}
+
+function drawDeepSky(ctx: CanvasRenderingContext2D, view: Viewport, frame: FrameResult, a: Mat3, projection: Projection): void {
+  ctx.strokeStyle = COLORS.deepSky;
+  ctx.fillStyle = COLORS.deepSky;
+  ctx.lineWidth = 1;
+  for (const object of MESSIER) {
+    const at = projectDirection(a, directionFromRaDec(object.raDeg, object.decDeg), projection);
+    if (!at || !near(frame, at[0], at[1], 0)) {
+      continue;
+    }
+    const [x, y] = toScreen(view, at[0], at[1]);
+    // A lozenge, which no star marker is.
+    const half = 6;
+    ctx.beginPath();
+    ctx.moveTo(crisp(x), crisp(y) - half);
+    ctx.lineTo(crisp(x) + half, crisp(y));
+    ctx.lineTo(crisp(x), crisp(y) + half);
+    ctx.lineTo(crisp(x) - half, crisp(y));
+    ctx.closePath();
+    ctx.stroke();
+    ctx.fillText(object.name, x + 10, y + 10);
+  }
+}
+
+function drawObjects(ctx: CanvasRenderingContext2D, view: Viewport, frame: FrameResult): void {
+  ctx.strokeStyle = COLORS.object;
+  ctx.fillStyle = COLORS.object;
+  frame.rso?.objects.forEach((object, index) => {
+    const [[ax, ay], [bx, by]] = object.endsPx;
+    const [x0, y0] = toScreen(view, ax, ay);
+    const [x1, y1] = toScreen(view, bx, by);
+    const length = Math.hypot(x1 - x0, y1 - y0) || 1;
+    // Offset to one side, so that the streak itself stays in view.
+    const [nx, ny] = [(-(y1 - y0) / length) * 7, ((x1 - x0) / length) * 7];
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x0 + nx, y0 + ny);
+    ctx.lineTo(x1 + nx, y1 + ny);
+    ctx.stroke();
+    cross(ctx, x0, y0, 11, 4);
+    cross(ctx, x1, y1, 11, 4);
+    ctx.fillText(`OBJ ${index + 1}`, Math.max(x0, x1) + 14, (x0 > x1 ? y0 : y1) + 12);
+  });
+}
+
 export interface OverlayContext {
   /** Lens distortion of the camera that produced the frame (k1 is taken from the solution). */
   distortion: readonly [number, number, number, number, number];
@@ -137,6 +233,15 @@ export function drawOverlay(
   }
   if (options.reticle) {
     drawReticle(ctx, view, frame);
+  }
+  if (gridQ && (options.constellations || options.deepSky)) {
+    const matrix = attitudeMatrix(gridQ);
+    if (options.constellations) {
+      drawConstellations(ctx, view, frame, matrix, projection);
+    }
+    if (options.deepSky) {
+      drawDeepSky(ctx, view, frame, matrix, projection);
+    }
   }
 
   const matchByDetection = new Map(attitude?.matches.map((m) => [m.detection, m]) ?? []);
@@ -240,4 +345,8 @@ export function drawOverlay(
       }
     }
   });
+
+  if (options.objects) {
+    drawObjects(ctx, view, frame);
+  }
 }

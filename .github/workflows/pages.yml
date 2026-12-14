@@ -35,6 +35,8 @@ jobs:
         working-directory: web
       - run: npm run build
         working-directory: web
+      - name: The catalog the site fetches is in it
+        run: test -s web/dist/catalogs/hip80.astc && cmp data/hip80.astc web/dist/catalogs/hip80.astc
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist

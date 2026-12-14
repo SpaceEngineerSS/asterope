@@ -18,6 +18,47 @@ export interface MissionSetup {
   earthLimbExclusionDeg: number;
   moonExclusionDeg: number;
   orbits: number;
+  /** A two-line element set as pasted; empty for the circular orbit above. */
+  tle: string;
+  /** Further heads on the same body, pointed as the first one is. */
+  heads: readonly HeadSetup[];
+}
+
+export interface HeadSetup {
+  tiltDeg: number;
+  azimuthDeg: number;
+}
+
+/** Most heads a mission follows, the first included. */
+export const MAX_HEADS = 4;
+
+/** The two lines of an element set found in pasted text, and its period. */
+export interface ElementSet {
+  lines: readonly [string, string];
+  periodSeconds: number;
+}
+
+/**
+ * Finds the two lines of an element set in pasted text, with or without a
+ * name line above them. Only their shape is checked here; the engine checks
+ * the sums and refuses a set it cannot propagate.
+ */
+export function elementSet(text: string): ElementSet | null {
+  const lines = text.split(/\r?\n/).map((line) => line.trimEnd());
+  const first = lines.find((line) => /^1 [ 0-9A-Z]{5}/.test(line) && line.length >= 68);
+  const second = lines.find((line) => /^2 [ 0-9A-Z]{5}/.test(line) && line.length >= 68);
+  if (!first || !second) {
+    return null;
+  }
+  // Revolutions a day, columns 53 to 63 of the second line.
+  const perDay = Number(second.slice(52, 63));
+  return perDay > 0 ? { lines: [first, second], periodSeconds: 86400 / perDay } : null;
+}
+
+function direction(tiltDeg: number, azimuthDeg: number): [number, number, number] {
+  const tilt = tiltDeg * DEG;
+  const azimuth = azimuthDeg * DEG;
+  return [Math.sin(tilt) * Math.cos(azimuth), Math.sin(tilt) * Math.sin(azimuth), Math.cos(tilt)];
 }
 
 const DEG = Math.PI / 180;
@@ -43,19 +84,21 @@ export function orbitalPeriod(altitudeKm: number): number {
 }
 
 export function missionSpec(setup: MissionSetup): MissionSpec {
-  const tilt = setup.tiltDeg * DEG;
-  const azimuth = setup.azimuthDeg * DEG;
+  const elements = elementSet(setup.tle);
+  const period = elements?.periodSeconds ?? orbitalPeriod(setup.altitudeKm);
   return {
     altitudeKm: setup.altitudeKm,
     inclinationDeg: setup.inclinationDeg,
     nodeDeg: setup.nodeDeg,
     julianDate: julianDate(setup.year, setup.month, setup.day),
-    boresight: [Math.sin(tilt) * Math.cos(azimuth), Math.sin(tilt) * Math.sin(azimuth), Math.cos(tilt)],
+    boresight: direction(setup.tiltDeg, setup.azimuthDeg),
     spinDeg: [0.8 * setup.tumbleDeg, 0.6 * setup.tumbleDeg, 0],
     sunExclusionDeg: setup.sunExclusionDeg,
     earthLimbExclusionDeg: setup.earthLimbExclusionDeg,
     moonExclusionDeg: setup.moonExclusionDeg,
     orbits: setup.orbits,
-    stepSeconds: (orbitalPeriod(setup.altitudeKm) * setup.orbits) / SAMPLES,
+    stepSeconds: (period * setup.orbits) / SAMPLES,
+    tle: elements?.lines ?? null,
+    heads: setup.heads.slice(0, MAX_HEADS - 1).map((head) => direction(head.tiltDeg, head.azimuthDeg)),
   };
 }

@@ -246,6 +246,38 @@ export interface WcsText {
   bottom: string;
 }
 
+/** Something that moved against the stars during the exposure. */
+export interface RsoObject {
+  /** Right ascension and declination of the two ends, degrees. One frame does not say which came first. */
+  endsDeg: [[number, number], [number, number]];
+  middleDeg: [number, number];
+  /** Rate against the stars, arcseconds per second. */
+  rateArcsecS: number;
+  /** From the frame's own matched stars; null without enough of them. */
+  magnitude: number | null;
+  snr: number;
+  /** The two ends in the frame, pixels. */
+  endsPx: [[number, number], [number, number]];
+  directionKnown: boolean;
+}
+
+/** What the streaks of a solved frame were taken for. */
+export interface RsoResult {
+  objects: RsoObject[];
+  starTrails: number;
+  planets: number;
+  particleTracks: number;
+  cutByEdge: number;
+  /** Exposure the frame was measured with, seconds. */
+  exposure: number;
+  /** Julian date (UTC) of the middle of the exposure, when it was given. */
+  jdUtc: number | null;
+  /** The objects as a CCSDS tracking data message; null without a time or without objects. */
+  tdm: string | null;
+  /** The objects as IOD lines; null without a time or without objects. */
+  iod: string | null;
+}
+
 export interface FrameResult {
   width: number;
   height: number;
@@ -257,6 +289,8 @@ export interface FrameResult {
   field: FieldStar[];
   /** World-coordinate keywords of the solution, as the engine writes them. */
   wcs: WcsText | null;
+  /** Set when the frame was solved with an exposure time to measure streaks by. */
+  rso: RsoResult | null;
   truth: TruthStar[];
   truthPointing: Pointing | null;
   truthQ: Quaternion | null;
@@ -306,6 +340,10 @@ export interface MissionSpec {
   moonExclusionDeg: number;
   orbits: number;
   stepSeconds: number;
+  /** A two-line element set to follow with SGP4 instead of the circular orbit. */
+  tle: readonly [string, string] | null;
+  /** Boresights of further heads on the same body, in the orbit's frame. */
+  heads: readonly [number, number, number][];
 }
 
 export type Blinder = 'none' | 'sun' | 'earth' | 'moon';
@@ -318,6 +356,8 @@ export interface MissionSample {
   eclipse: boolean;
   blinder: Blinder;
   pointing: Pointing;
+  /** What blinds each further head. */
+  others: Blinder[];
 }
 
 export interface MissionReport {
@@ -329,6 +369,11 @@ export interface MissionReport {
   inEclipse: number;
   longestBlindSeconds: number;
   bodyRateDeg: number;
+  /** Heads followed, the first included. */
+  heads: number;
+  /** Share of the samples in which no head has a clear view. */
+  noneClear: number;
+  longestNoneClearSeconds: number;
   samples: MissionSample[];
 }
 

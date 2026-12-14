@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 
 import type { CameraSpec, DesignReport, DesignSpec, SensorParams, SolverParams, TrialOutcome } from '../engine/types';
-import { appState, claimEngine, engineDefaults, openOnSyntheticBench } from './store';
+import { appState, claimEngine, engineDefaults, mainEngine, openOnSyntheticBench, sideEngine } from './store';
 
 /** What a Monte Carlo run of the designed camera measured. */
 export interface Verification {
@@ -80,8 +80,8 @@ export function evaluateDesign(): void {
   }
   evaluating = true;
   stale = false;
-  // The prediction only reads the catalog, so the frame held by another bench stays valid.
-  claimEngine('design').submit({ kind: 'design', spec: state.spec }, (response) => {
+  // The prediction only reads the catalog: it runs beside whatever the first engine is doing.
+  sideEngine().submit({ kind: 'design', spec: state.spec }, (response) => {
     evaluating = false;
     if (response.type === 'design') {
       update({ report: response.report, error: null });
@@ -148,7 +148,7 @@ export function verifyDesign(): void {
     return;
   }
   update({ verification: { ...state.verification, running: true, outcomes: [], error: null } });
-  verifyJob = claimEngine('validation').submit(
+  verifyJob = claimEngine('design').submit(
     {
       kind: 'monteCarlo',
       camera: simulatedCamera(report),
@@ -181,7 +181,7 @@ export function verifyDesign(): void {
 
 export function stopVerification(): void {
   if (verifyJob !== null) {
-    claimEngine('validation').cancel(verifyJob);
+    mainEngine().cancel(verifyJob);
   }
 }
 

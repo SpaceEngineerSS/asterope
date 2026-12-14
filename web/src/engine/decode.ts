@@ -15,6 +15,8 @@ import type {
   IndexInfo,
   RejectReason,
   Rejected,
+  RsoObject,
+  RsoResult,
   SearchProgress,
   SensorParams,
   SolveResult,
@@ -31,7 +33,7 @@ import type {
 const DETECT_HEADER = 10;
 const DETECTION_FIELDS = 9;
 const REJECTED_FIELDS = 4;
-const SOLUTION_HEADER = 33;
+const SOLUTION_HEADER = 34;
 const MATCH_FIELDS = 7;
 const FIELD_STAR_FIELDS = 4;
 const TRUTH_FIELDS = 5;
@@ -256,7 +258,7 @@ export function decodeSolve(b: Buffer): SolveResult {
       cx: at(b, 26),
       cy: at(b, 27),
       k1: at(b, 28),
-      k2: Number.isFinite(at(b, 31)) ? at(b, 31) : 0,
+      k2: Number.isFinite(at(b, 33)) ? at(b, 33) : 0,
       fovXDeg: at(b, 29),
     equidistant: at(b, 32) === 1,
     },
@@ -302,8 +304,8 @@ const TRACK_EVENTS: readonly TrackEvent[] = ['acquired', 'tracked', 'coasting', 
 /** Tracking event stored in header slot 31 by `Engine::track_step`. */
 const DESIGN_HEADER = 20;
 
-const MISSION_HEADER = 8;
-const MISSION_FIELDS = 9;
+const MISSION_HEADER = 11;
+const MISSION_FIELDS = 10;
 const BLINDERS: readonly Blinder[] = ['none', 'sun', 'earth', 'moon'];
 
 export function encodeMission(s: MissionSpec): Float64Array {
@@ -319,6 +321,7 @@ export function encodeMission(s: MissionSpec): Float64Array {
     s.moonExclusionDeg,
     s.orbits,
     s.stepSeconds,
+    ...s.heads.flat(),
   );
 }
 
@@ -327,6 +330,7 @@ export function decodeMission(b: Buffer): MissionReport {
   if (b.length !== MISSION_HEADER + count * MISSION_FIELDS) {
     throw new RangeError('mission buffer has the wrong length');
   }
+  const heads = at(b, 8);
   const samples: MissionSample[] = [];
   for (let i = 0; i < count; i += 1) {
     const o = MISSION_HEADER + i * MISSION_FIELDS;
@@ -338,6 +342,8 @@ export function decodeMission(b: Buffer): MissionReport {
       eclipse: at(b, o + 4) !== 0,
       blinder: BLINDERS[at(b, o + 5)] ?? 'none',
       pointing: { raDeg: at(b, o + 6), decDeg: at(b, o + 7), rollDeg: at(b, o + 8) },
+      // One base-4 digit a head, the second head lowest.
+      others: Array.from({ length: heads - 1 }, (_, head) => BLINDERS[Math.floor(at(b, o + 9) / 4 ** head) % 4] ?? 'none'),
     });
   }
   return {
@@ -348,6 +354,9 @@ export function decodeMission(b: Buffer): MissionReport {
     inEclipse: at(b, 5),
     longestBlindSeconds: at(b, 6),
     bodyRateDeg: at(b, 7),
+    heads,
+    noneClear: at(b, 9),
+    longestNoneClearSeconds: at(b, 10),
     samples,
   };
 }
@@ -455,4 +464,36 @@ export function decodeCentroidRow(b: Buffer, psfSigma: number, peakSnr: number |
 
 export function decodeWahba(b: Buffer): WahbaResult {
   return { cases: at(b, 0), worstQuestRad: at(b, 1), worstQMethodRad: at(b, 2), failures: at(b, 3) };
+}
+
+const RSO_HEADER = 5;
+const RSO_FIELDS = 14;
+
+/** The objects of a frame; the caller adds the exposure, the time and the files. */
+export function decodeRso(b: Buffer): Pick<RsoResult, 'objects' | 'starTrails' | 'planets' | 'particleTracks' | 'cutByEdge'> {
+  const count = at(b, 0);
+  if (b.length !== RSO_HEADER + count * RSO_FIELDS) {
+    throw new RangeError('object buffer has the wrong length');
+  }
+  const objects: RsoObject[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const o = RSO_HEADER + i * RSO_FIELDS;
+    const magnitude = at(b, o + 7);
+    objects.push({
+      endsDeg: [
+        [at(b, o), at(b, o + 1)],
+        [at(b, o + 2), at(b, o + 3)],
+      ],
+      middleDeg: [at(b, o + 4), at(b, o + 5)],
+      rateArcsecS: at(b, o + 6),
+      magnitude: Number.isFinite(magnitude) ? magnitude : null,
+      snr: at(b, o + 8),
+      endsPx: [
+        [at(b, o + 9), at(b, o + 10)],
+        [at(b, o + 11), at(b, o + 12)],
+      ],
+      directionKnown: at(b, o + 13) !== 0,
+    });
+  }
+  return { objects, starTrails: at(b, 1), planets: at(b, 2), particleTracks: at(b, 3), cutByEdge: at(b, 4) };
 }

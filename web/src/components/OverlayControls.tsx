@@ -15,6 +15,9 @@ const FLAGS: readonly { key: Flag; label: string; swatch?: string }[] = [
   { key: 'catalog', label: 'Catalog', swatch: COLORS.catalog },
   { key: 'graticule', label: 'RA/Dec grid' },
   { key: 'reticle', label: 'Reticle' },
+  { key: 'constellations', label: 'Constellations' },
+  { key: 'deepSky', label: 'Messier', swatch: COLORS.deepSky },
+  { key: 'objects', label: 'Objects', swatch: COLORS.object },
 ];
 
 export function OverlayControls({ bench, overlay }: { bench: Bench; overlay: OverlayOptions }) {

@@ -12,7 +12,8 @@ use asterope_core::camera::{Camera, Distortion, Projection};
 use asterope_core::catalog::Catalog;
 use asterope_core::design::{evaluate, Exposure, Optics};
 use asterope_core::detect::{
-    detect, CentroidMethod, DetectConfig, DetectOutput, Frame, RejectReason,
+    detect, detect_in, streaks_in, CentroidMethod, DetectConfig, DetectOutput, Frame, RejectReason,
+    Streak, StreakConfig,
 };
 use asterope_core::index::PairIndex;
 use asterope_core::lis::LisOutput;
@@ -21,9 +22,13 @@ use asterope_core::orbit::{Blinder, Exclusion, Orbit, Pointing, Surroundings};
 use asterope_core::pipeline::MAX_PYRAMIDS_PER_FRAME;
 use asterope_core::pipeline::{detection_vectors, SolverConfig};
 use asterope_core::rng::{derive_seed, Rng};
+use asterope_core::rso::{extract, radec, star_positions, RsoConfig, RsoObservation, RsoScene};
+use asterope_core::scratch::Scratch;
+use asterope_core::sgp4::{teme_to_j2000, Sgp4};
 use asterope_core::sim::{simulate, Imperfections, SensorModel, StrayLight, TruthStar};
 use asterope_core::stack::Stacker;
-use asterope_core::track::{propagate, TrackConfig, TrackEvent, TrackScene, Tracker};
+use asterope_core::tle::Tle;
+use asterope_core::track::{propagate, rate_between, TrackConfig, TrackEvent, TrackScene, Tracker};
 use asterope_core::validation::{
     attitude_error, centroid_suite, disturbed_sensor, run_trial, wahba_suite, Scenario,
     StressParameter, TrialClass,
@@ -44,7 +49,7 @@ pub const SOLVER_PARAMS: usize = 18;
 pub const DETECT_HEADER: usize = 10;
 pub const DETECTION_FIELDS: usize = 9;
 pub const REJECTED_FIELDS: usize = 4;
-pub const SOLUTION_HEADER: usize = 33;
+pub const SOLUTION_HEADER: usize = 34;
 pub const MATCH_FIELDS: usize = 7;
 pub const FIELD_STAR_FIELDS: usize = 4;
 pub const TRUTH_FIELDS: usize = 5;
@@ -52,8 +57,16 @@ pub const TRIAL_FIELDS: usize = 12;
 pub const DESIGN_PARAMS: usize = 15;
 pub const DESIGN_HEADER: usize = 20;
 pub const MISSION_PARAMS: usize = 15;
-pub const MISSION_HEADER: usize = 8;
-pub const MISSION_FIELDS: usize = 9;
+pub const MISSION_HEADER: usize = 11;
+pub const MISSION_FIELDS: usize = 10;
+/// Most heads a mission follows.
+pub const MISSION_MAX_HEADS: usize = 4;
+pub const RSO_HEADER: usize = 5;
+pub const RSO_FIELDS: usize = 14;
+/// Streaks measured in a frame, and objects kept of them.
+const RSO_MOST: usize = 64;
+/// Terrestrial time less UTC, seconds, since 2017.
+const TT_LESS_UTC: f64 = 69.184;
 /// Most samples a mission may hold, so a small step cannot exhaust memory.
 const MISSION_MAX_SAMPLES: usize = 20_000;
 
@@ -236,6 +249,7 @@ struct Session {
 }
 
 pub struct Engine {
+    epoch_year: f64,
     catalog: Catalog,
     catalog_now: Catalog,
     context: Option<Context>,
@@ -262,9 +276,11 @@ impl VideoStack {
 impl Engine {
     /// `epoch_year` is the observation epoch used for real photographs.
     pub fn new(epoch_year: f64) -> EngineResult<Engine> {
+        let epoch_year = epoch_year.clamp(1900.0, 2200.0);
         let catalog = Catalog::parse(CATALOG).map_err(text)?;
-        let catalog_now = catalog.at_epoch(epoch_year.clamp(1900.0, 2200.0));
+        let catalog_now = catalog.at_epoch(epoch_year);
         Ok(Engine {
+            epoch_year,
             catalog,
             catalog_now,
             context: None,
@@ -276,6 +292,27 @@ impl Engine {
 
     pub fn catalog_size(&self) -> u32 {
         self.catalog.len() as u32
+    }
+
+    /// Magnitude of the faintest star of the catalog in use.
+    pub fn catalog_limit(&self) -> f64 {
+        self.catalog.mag_limit()
+    }
+
+    /// Replaces the catalog with the `.astc` file in `bytes`, or with the
+    /// built-in one when `bytes` is empty. The camera has to be configured
+    /// again afterwards. A file that does not parse leaves the engine as
+    /// it was.
+    pub fn set_catalog(&mut self, bytes: &[u8]) -> EngineResult<()> {
+        let catalog =
+            Catalog::parse(if bytes.is_empty() { CATALOG } else { bytes }).map_err(text)?;
+        self.catalog_now = catalog.at_epoch(self.epoch_year);
+        self.catalog = catalog;
+        self.context = None;
+        self.session = None;
+        self.tracker = Tracker::new();
+        self.video = VideoStack::new();
+        Ok(())
     }
 
     fn context(&self) -> EngineResult<&Context> {
@@ -469,18 +506,25 @@ impl Engine {
     /// boresight x, y, z in the orbit's frame (along track, orbit normal,
     /// up), spin rate x, y, z (deg/s; all zero keeps the camera fixed to
     /// the orbit), exclusion angles from the Sun, the Earth's limb and the
-    /// Moon (deg), number of orbits, step (s)]`.
+    /// Moon (deg), number of orbits, step (s)]`, and then the boresights
+    /// of up to three further heads on the same body, three values each,
+    /// in the orbit's frame as the body is carried at the start.
     ///
-    /// Output header (8 values): `0` orbital period (s), `1` samples,
-    /// `2..5` share of samples blinded by the Sun, the Earth and the Moon,
-    /// `5` share in the Earth's shadow, `6` longest blinded stretch (s),
-    /// `7` body rate (deg/s). Then nine values per sample: time (s),
-    /// angles from the boresight to the Sun, the Earth's limb and the Moon
-    /// (deg), eclipse flag, blinder (0 none, 1 Sun, 2 Earth, 3 Moon), and
-    /// the boresight's right ascension, declination and roll (deg).
+    /// Output header (11 values): `0` orbital period (s), `1` samples,
+    /// `2..5` share of samples in which the first head is blinded by the
+    /// Sun, the Earth and the Moon, `5` share in the Earth's shadow, `6`
+    /// its longest blinded stretch (s), `7` body rate (deg/s), `8` heads,
+    /// `9` share of samples in which no head is clear, `10` the longest
+    /// such stretch (s). Then ten values per sample: time (s), angles from
+    /// the first boresight to the Sun, the Earth's limb and the Moon
+    /// (deg), eclipse flag, blinder of the first head (0 none, 1 Sun, 2
+    /// Earth, 3 Moon), the boresight's right ascension, declination and
+    /// roll (deg), and the blinders of the further heads as digits in
+    /// base 4, the second head lowest.
     pub fn mission(&self, spec: &[f64]) -> EngineResult<Vec<f64>> {
-        if spec.len() != MISSION_PARAMS {
-            return Err(format!("expected {MISSION_PARAMS} mission parameters"));
+        let plan = MissionPlan::from(spec)?;
+        if !(150.0..=40_000.0).contains(&param(spec, 0)?) {
+            return Err("mission parameters out of range".into());
         }
         let orbit = Orbit::circular(
             param(spec, 0)?,
@@ -488,88 +532,51 @@ impl Engine {
             param(spec, 2)? * DEG,
             param(spec, 3)?,
         );
-        let boresight = Vec3::new(param(spec, 4)?, param(spec, 5)?, param(spec, 6)?);
-        let spin = Vec3::new(param(spec, 7)?, param(spec, 8)?, param(spec, 9)?).scale(DEG);
-        let exclusion = Exclusion {
-            sun: param(spec, 10)? * DEG,
-            earth_limb: param(spec, 11)? * DEG,
-            moon: param(spec, 12)? * DEG,
-        };
-        let (orbits, step) = (param(spec, 13)?, param(spec, 14)?);
-        let valid = spec.iter().all(|v| v.is_finite())
-            && (150.0..=40_000.0).contains(&param(spec, 0)?)
-            && orbits > 0.0
-            && step > 0.0
-            && (boresight.norm() > 1e-6 || spin.norm() > 0.0);
-        if !valid {
-            return Err("mission parameters out of range".into());
-        }
-        let span = orbit.period() * orbits;
-        let samples = ((span / step) as usize).clamp(1, MISSION_MAX_SAMPLES);
-        let step = span / samples as f64;
-        let pointing = if spin.norm() > 0.0 {
-            Pointing::Spinning {
-                start: Quat::IDENTITY,
-                rate: spin,
-            }
-        } else {
-            Pointing::Local {
-                boresight,
-                roll: 0.0,
-            }
-        };
-        let mut out = vec![0.0; MISSION_HEADER];
-        out.reserve(samples * MISSION_FIELDS);
-        let (mut blinded, mut eclipsed) = ([0.0f64; 4], 0.0f64);
-        let (mut stretch, mut longest, mut rate_sum) = (0.0f64, 0.0f64, 0.0f64);
-        for sample in 0..samples {
-            let time = sample as f64 * step;
+        let pointing = plan.pointing();
+        plan.follow(orbit.period(), |time| {
             let (attitude, rate) = pointing.attitude(&orbit, time);
-            let matrix = attitude.to_matrix();
             let (position, _) = orbit.state(time);
-            let around = Surroundings::of(matrix.r2, position, orbit.julian_date(time));
-            let code = match around.blinder(&exclusion) {
-                None => 0usize,
-                Some(Blinder::Sun) => 1,
-                Some(Blinder::Earth) => 2,
-                Some(Blinder::Moon) => 3,
+            Ok((attitude, rate, position, orbit.julian_date(time)))
+        })
+    }
+
+    /// [`Engine::mission`] on the orbit of a two-line element set,
+    /// propagated with SGP4 from the Julian date of the plan. Altitude,
+    /// inclination and node of the plan are not used. Fails for a set that
+    /// does not parse and for a period of 225 minutes or more.
+    pub fn mission_tle(&self, line1: &str, line2: &str, spec: &[f64]) -> EngineResult<Vec<f64>> {
+        let plan = MissionPlan::from(spec)?;
+        let tle = Tle::parse(line1.trim_end(), line2.trim_end()).map_err(text)?;
+        let model = Sgp4::new(&tle).map_err(text)?;
+        let start_tt = param(spec, 3)?;
+        let state = |time: f64| -> EngineResult<(Vec3, Vec3, f64)> {
+            let jd_tt = start_tt + time / 86_400.0;
+            let minutes = (jd_tt - TT_LESS_UTC / 86_400.0 - tle.epoch_jd) * 1_440.0;
+            let state = model.propagate(minutes).map_err(text)?;
+            let turn = teme_to_j2000(jd_tt);
+            Ok((
+                turn.mul_vec(state.position),
+                turn.mul_vec(state.velocity),
+                jd_tt,
+            ))
+        };
+        let pointing = plan.pointing();
+        let boresight = plan.boresight;
+        plan.follow(tle.period_minutes() * 60.0, |time| {
+            let (position, _, jd_tt) = state(time)?;
+            let local = |at: f64| -> EngineResult<Quat> {
+                let (position, velocity, _) = state(at)?;
+                Ok(local_attitude(position, velocity, boresight))
             };
-            if let Some(slot) = blinded.get_mut(code) {
-                *slot += 1.0;
-            }
-            eclipsed += f64::from(u8::from(around.in_eclipse));
-            stretch = if code == 0 { 0.0 } else { stretch + step };
-            longest = longest.max(stretch);
-            rate_sum += rate.norm();
-            let sky = radec_roll_from_attitude(&matrix);
-            out.extend_from_slice(&[
-                time,
-                around.sun_angle / DEG,
-                around.earth_limb_angle / DEG,
-                around.moon_angle / DEG,
-                f64::from(u8::from(around.in_eclipse)),
-                code as f64,
-                sky.ra / DEG,
-                sky.dec / DEG,
-                sky.roll / DEG,
-            ]);
-        }
-        let n = samples as f64;
-        let [_, sun, earth, moon] = blinded;
-        let header = [
-            orbit.period(),
-            n,
-            sun / n,
-            earth / n,
-            moon / n,
-            eclipsed / n,
-            longest,
-            rate_sum / n / DEG,
-        ];
-        for (slot, value) in out.iter_mut().zip(header) {
-            *slot = value;
-        }
-        Ok(out)
+            let (attitude, rate) = match pointing {
+                Pointing::Local { .. } => (
+                    local(time)?,
+                    rate_between(local(time - 0.5)?, local(time + 0.5)?, 1.0),
+                ),
+                other => other.attitude(&Orbit::circular(500.0, 0.0, 0.0, start_tt), time),
+            };
+            Ok((attitude, rate, position, jd_tt))
+        })
     }
 
     /// Predicts the performance of a camera design.
@@ -772,7 +779,7 @@ impl Engine {
 
     /// Identifies the stored detections and solves the attitude.
     ///
-    /// Header (32 values): `0` solved, `1` triads, `2` pyramids, `3` scales
+    /// Header (34 values): `0` solved, `1` triads, `2` pyramids, `3` scales
     /// tried, `4` calibration refined, `5..9` quaternion (x, y, z, w),
     /// `9..12` RA / Dec / roll (deg), `12` RMS residual (arcsec), `13`
     /// lambda max, `14` QUEST vs q-method (rad), `15` chance probability,
@@ -780,7 +787,7 @@ impl Engine {
     /// detection indices, `23` match count, `24..28` fx, fy, cx, cy, `28` k1,
     /// `29` horizontal field of view (deg), `30` QUEST vs SVD (rad), `31`
     /// tracking event (`track_step` only), `32` lens model (0 pinhole, 1
-    /// equidistant).
+    /// equidistant), `33` k2.
     /// Then per match `[detection, hip, magnitude, residual (arcsec),
     /// predicted x, predicted y, catalog index]`.
     pub fn identify(&mut self, solver: &[f64]) -> EngineResult<Vec<f64>> {
@@ -1039,6 +1046,181 @@ pub fn advance_pointing(pointing: &[f64], rate: &[f64], dt: f64) -> EngineResult
     Ok(vec![next.ra / DEG, next.dec / DEG, next.roll / DEG])
 }
 
+/// What a mission is asked for, apart from the orbit.
+struct MissionPlan {
+    boresight: Vec3,
+    spin: Vec3,
+    exclusion: Exclusion,
+    orbits: f64,
+    step: f64,
+    /// Boresights of the heads in the axes of the first one's sensor.
+    heads: Vec<Vec3>,
+}
+
+impl MissionPlan {
+    fn from(spec: &[f64]) -> EngineResult<MissionPlan> {
+        let extra = spec.len().saturating_sub(MISSION_PARAMS);
+        if spec.len() < MISSION_PARAMS || !extra.is_multiple_of(3) || extra / 3 >= MISSION_MAX_HEADS
+        {
+            return Err(format!(
+                "expected {MISSION_PARAMS} mission parameters and three more for each further head"
+            ));
+        }
+        let boresight = Vec3::new(param(spec, 4)?, param(spec, 5)?, param(spec, 6)?);
+        let spin = Vec3::new(param(spec, 7)?, param(spec, 8)?, param(spec, 9)?).scale(DEG);
+        let (orbits, step) = (param(spec, 13)?, param(spec, 14)?);
+        let valid = spec.iter().all(|v| v.is_finite())
+            && orbits > 0.0
+            && step > 0.0
+            && (boresight.norm() > 1e-6 || spin.norm() > 0.0);
+        if !valid {
+            return Err("mission parameters out of range".into());
+        }
+        // The body's axes in the orbit's frame, as `local_attitude` lays
+        // them: a further head keeps its place against these.
+        let body = local_attitude(Vec3::Z, Vec3::X, boresight).to_matrix();
+        let mut heads = vec![Vec3::Z];
+        for [x, y, z] in spec.get(MISSION_PARAMS..).unwrap_or(&[]).as_chunks::<3>().0 {
+            let (x, y, z) = (*x, *y, *z);
+            // Along track, orbit normal and up are x, y and z of the
+            // orbit `local_attitude` was given above.
+            let direction = Vec3::new(x, y, z)
+                .normalized()
+                .ok_or("a head needs a boresight")?;
+            heads.push(body.mul_vec(direction));
+        }
+        Ok(MissionPlan {
+            boresight,
+            spin,
+            exclusion: Exclusion {
+                sun: param(spec, 10)? * DEG,
+                earth_limb: param(spec, 11)? * DEG,
+                moon: param(spec, 12)? * DEG,
+            },
+            orbits,
+            step,
+            heads,
+        })
+    }
+
+    fn pointing(&self) -> Pointing {
+        if self.spin.norm() > 0.0 {
+            Pointing::Spinning {
+                start: Quat::IDENTITY,
+                rate: self.spin,
+            }
+        } else {
+            Pointing::Local {
+                boresight: self.boresight,
+                roll: 0.0,
+            }
+        }
+    }
+
+    /// Samples the span. `carry` gives the attitude and body rate of the
+    /// first head, the position from the Earth's center (km) and the
+    /// Julian date at a time in seconds.
+    fn follow(
+        &self,
+        period: f64,
+        carry: impl Fn(f64) -> EngineResult<(Quat, Vec3, Vec3, f64)>,
+    ) -> EngineResult<Vec<f64>> {
+        let span = period * self.orbits;
+        let samples = ((span / self.step) as usize).clamp(1, MISSION_MAX_SAMPLES);
+        let step = span / samples as f64;
+        let mut out = vec![0.0; MISSION_HEADER];
+        out.reserve(samples * MISSION_FIELDS);
+        let (mut blinded, mut eclipsed) = ([0.0f64; 4], 0.0f64);
+        let (mut stretch, mut longest, mut rate_sum) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut none_clear, mut dark_stretch, mut longest_dark) = (0.0f64, 0.0f64, 0.0f64);
+        let code_of = |around: &Surroundings| match around.blinder(&self.exclusion) {
+            None => 0usize,
+            Some(Blinder::Sun) => 1,
+            Some(Blinder::Earth) => 2,
+            Some(Blinder::Moon) => 3,
+        };
+        for sample in 0..samples {
+            let time = sample as f64 * step;
+            let (attitude, rate, position, jd) = carry(time)?;
+            let matrix = attitude.to_matrix();
+            let around = Surroundings::of(matrix.r2, position, jd);
+            let code = code_of(&around);
+            if let Some(slot) = blinded.get_mut(code) {
+                *slot += 1.0;
+            }
+            eclipsed += f64::from(u8::from(around.in_eclipse));
+            stretch = if code == 0 { 0.0 } else { stretch + step };
+            longest = longest.max(stretch);
+            rate_sum += rate.norm();
+            // The further heads, each a digit in base 4.
+            let (mut others, mut place, mut any_clear) = (0.0, 1.0, code == 0);
+            for mounting in self.heads.iter().skip(1) {
+                let boresight = matrix.transpose().mul_vec(*mounting);
+                let code = code_of(&Surroundings::of(boresight, position, jd));
+                others += place * code as f64;
+                place *= 4.0;
+                any_clear |= code == 0;
+            }
+            none_clear += f64::from(u8::from(!any_clear));
+            dark_stretch = if any_clear { 0.0 } else { dark_stretch + step };
+            longest_dark = longest_dark.max(dark_stretch);
+            let sky = radec_roll_from_attitude(&matrix);
+            out.extend_from_slice(&[
+                time,
+                around.sun_angle / DEG,
+                around.earth_limb_angle / DEG,
+                around.moon_angle / DEG,
+                f64::from(u8::from(around.in_eclipse)),
+                code as f64,
+                sky.ra / DEG,
+                sky.dec / DEG,
+                sky.roll / DEG,
+                others,
+            ]);
+        }
+        let n = samples as f64;
+        let [_, sun, earth, moon] = blinded;
+        let header = [
+            period,
+            n,
+            sun / n,
+            earth / n,
+            moon / n,
+            eclipsed / n,
+            longest,
+            rate_sum / n / DEG,
+            self.heads.len() as f64,
+            none_clear / n,
+            longest_dark,
+        ];
+        for (slot, value) in out.iter_mut().zip(header) {
+            *slot = value;
+        }
+        Ok(out)
+    }
+}
+
+/// Attitude of a camera fixed to its orbit, as `orbit::Pointing::Local`
+/// lays it: the boresight given along the track, along the orbit normal
+/// and away from the Earth, image "up" from the orbit normal.
+fn local_attitude(position: Vec3, velocity: Vec3, boresight: Vec3) -> Quat {
+    let up = position.normalized().unwrap_or(Vec3::Z);
+    let normal = position.cross(velocity).normalized().unwrap_or(Vec3::Z);
+    let along = normal.cross(up);
+    let local = boresight.normalized().unwrap_or(Vec3::Z);
+    let z = (along.scale(local.x) + normal.scale(local.y) + up.scale(local.z))
+        .normalized()
+        .unwrap_or(up);
+    let reference = if z.cross(normal).norm() > 1e-6 {
+        normal
+    } else {
+        along
+    };
+    let x = reference.cross(z).normalized().unwrap_or(along);
+    let y = z.cross(x);
+    Quat::from_matrix(&asterope_core::math::Mat3::from_rows(x, y, z)).unwrap_or(Quat::IDENTITY)
+}
+
 fn projection_from(code: f64) -> Projection {
     if code == 1.0 {
         Projection::Equidistant
@@ -1071,7 +1253,7 @@ fn encode_solution(solved: &ImageSolution, catalog: &Catalog) -> Vec<f64> {
         set(27, camera.cy);
         set(28, camera.distortion.k1);
         set(29, camera.fov_x() / DEG);
-        set(31, camera.distortion.k2);
+        set(33, camera.distortion.k2);
         set(32, projection_code(camera.projection));
         let Some(solution) = &solved.lis.solution else {
             return out;
@@ -1121,15 +1303,150 @@ fn encode_solution(solved: &ImageSolution, catalog: &Catalog) -> Vec<f64> {
 }
 
 impl Engine {
-    /// Catalog stars that a camera with the given intrinsics would see at
-    /// attitude `q`: `[hip, x, y, magnitude]` each.
-    pub fn field(&self, q: &[f64], intrinsics: &[f64], mag_limit: f64) -> EngineResult<Vec<f64>> {
+    /// Measures the streaks of the frame the engine holds and reports
+    /// those that moved against the stars, for the attitude `q` and the
+    /// camera `[fx, fy, cx, cy, k1, equidistant, k2]` a solution gave.
+    /// `timing` is `[exposure (s), Julian date (TT)]`, the date placing the
+    /// planets and the Moon or leaving them out when zero, and then the
+    /// body rate about the sensor axes in degrees a second, which is left
+    /// out for a camera at rest.
+    /// `matches` is `[detection, magnitude]` for each matched star and
+    /// gives the magnitudes their zero point.
+    ///
+    /// Output header (5 values): objects, star trails, planets, particle
+    /// tracks, streaks cut by the edge. Then per object 14 values: right
+    /// ascension and declination of the two ends (deg), of the middle,
+    /// rate (arcsec/s), magnitude (NaN when unknown), signal to noise, the
+    /// ends in pixels `x0, y0, x1, y1`, and whether the order is known.
+    pub fn rso(
+        &self,
+        solver: &[f64],
+        q: &[f64],
+        intrinsics: &[f64],
+        timing: &[f64],
+        matches: &[f64],
+    ) -> EngineResult<Vec<f64>> {
+        let (exposure, jd_tt) = (param(timing, 0)?, param(timing, 1)?);
+        let rate = timing.get(2..).unwrap_or(&[]);
+        if !(exposure > 0.0 && exposure.is_finite()) {
+            return Err("the exposure is in seconds, above zero".into());
+        }
+        let mut config = solver_from(solver)?;
         let context = self.context()?;
+        config.detect.saturation = config.detect.saturation.saturating_mul(context.stack_scale);
         let attitude = Quat::new(param(q, 0)?, param(q, 1)?, param(q, 2)?, param(q, 3)?)
             .normalized()
-            .ok_or("quaternion has zero norm")?
-            .to_matrix();
-        let camera = Camera {
+            .ok_or("quaternion has zero norm")?;
+        let camera = self.solved_camera(intrinsics)?;
+        let frame = Frame::new(context.camera.width, context.camera.height, &context.pixels)
+            .map_err(text)?;
+        let mut scratch = Scratch::growing();
+        detect_in(&frame, &config.detect, &mut scratch).map_err(text)?;
+        let mut streaks = [Streak::default(); RSO_MOST];
+        let measured = streaks_in(
+            &frame,
+            &config.detect,
+            &StreakConfig::default(),
+            &scratch,
+            &mut streaks,
+        )
+        .map_err(text)?;
+
+        // The zero point as `rso::zero_point` takes it: the median over
+        // the matched stars of magnitude plus 2.5 log10 of the flux.
+        let mut zero: Vec<f64> = matches
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|[detection, mag]| {
+                let detection = scratch.detections().get(*detection as usize)?;
+                (detection.flux > 0.0 && !detection.saturated)
+                    .then(|| mag + 2.5 * detection.flux.log10())
+            })
+            .collect();
+        zero.sort_by(f64::total_cmp);
+        let zero_point = (zero.len() >= 3)
+            .then(|| zero.get(zero.len() / 2).copied())
+            .flatten();
+
+        let mut field = vec![(0.0, 0.0); 4096];
+        let stars = star_positions(
+            self.catalog_for(context.current_epoch),
+            &camera,
+            attitude,
+            &mut field,
+        )
+        .map_err(text)?;
+        let body_rate = match rate {
+            [x, y, z] => Some(Vec3::new(*x, *y, *z).scale(DEG)),
+            _ => None,
+        };
+        let scene = RsoScene {
+            camera: &camera,
+            attitude,
+            body_rate,
+            exposure,
+            time: 0.0,
+            jd_tt: (jd_tt > 0.0).then_some(jd_tt),
+            observer_km: Vec3::ZERO,
+            zero_point,
+            field: field.get(..stars).unwrap_or(&[]),
+        };
+        let blank = RsoObservation {
+            ends: [Vec3::Z; 2],
+            ends_if_reversed: [Vec3::Z; 2],
+            middle: Vec3::Z,
+            direction_known: false,
+            rate: 0.0,
+            mag: None,
+            snr: 0.0,
+            time: 0.0,
+            exposure: 0.0,
+            ends_px: [(0.0, 0.0); 2],
+        };
+        let mut objects = [blank; RSO_MOST];
+        let stats = extract(
+            streaks.get(..measured.found).unwrap_or(&[]),
+            &scene,
+            &RsoConfig::default(),
+            &mut objects,
+        );
+        let mut out = vec![
+            stats.objects as f64,
+            stats.stars as f64,
+            stats.planets as f64,
+            stats.particle_tracks as f64,
+            stats.cut_by_edge as f64,
+        ];
+        for object in objects.iter().take(stats.objects) {
+            let [first, last] = object.ends.map(radec);
+            let middle = radec(object.middle);
+            let [(x0, y0), (x1, y1)] = object.ends_px;
+            out.extend([
+                first.0 / DEG,
+                first.1 / DEG,
+                last.0 / DEG,
+                last.1 / DEG,
+                middle.0 / DEG,
+                middle.1 / DEG,
+                object.rate / ARCSEC,
+                object.mag.unwrap_or(f64::NAN),
+                object.snr,
+                x0,
+                y0,
+                x1,
+                y1,
+                f64::from(u8::from(object.direction_known)),
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// The camera a solution found: `[fx, fy, cx, cy, k1, lens model,
+    /// k2]` over the configured one.
+    fn solved_camera(&self, intrinsics: &[f64]) -> EngineResult<Camera> {
+        let context = self.context()?;
+        Ok(Camera {
             fx: param(intrinsics, 0)?,
             fy: param(intrinsics, 1)?,
             cx: param(intrinsics, 2)?,
@@ -1149,7 +1466,18 @@ impl Engine {
                 .get(5)
                 .map_or(context.camera.projection, |code| projection_from(*code)),
             ..context.camera
-        };
+        })
+    }
+
+    /// Catalog stars that a camera with the given intrinsics would see at
+    /// attitude `q`: `[hip, x, y, magnitude]` each.
+    pub fn field(&self, q: &[f64], intrinsics: &[f64], mag_limit: f64) -> EngineResult<Vec<f64>> {
+        let context = self.context()?;
+        let attitude = Quat::new(param(q, 0)?, param(q, 1)?, param(q, 2)?, param(q, 3)?)
+            .normalized()
+            .ok_or("quaternion has zero norm")?
+            .to_matrix();
+        let camera = self.solved_camera(intrinsics)?;
         let cos_limit = asterope_core::math::cos(camera.half_diagonal().min(1.5));
         let mut out = Vec::new();
         for star in self.catalog_for(context.current_epoch).stars() {
@@ -1314,6 +1642,79 @@ pub fn wcs_text(
     })
 }
 
+/// The time of a Julian date to the millisecond. A Julian date of this
+/// century holds a time to 40 microseconds, and a time typed as a whole
+/// second is to be written as one.
+fn utc_of(jd_utc: f64) -> EngineResult<asterope_io::UtcTime> {
+    let mut time = asterope_io::UtcTime::from_julian_date(jd_utc + 0.0005 / 86_400.0)
+        .ok_or("the time is out of range")?;
+    time.second = (time.second * 1_000.0).floor() / 1_000.0;
+    Ok(time)
+}
+
+/// A CCSDS tracking data message of the positions in `observations`,
+/// `[Julian date (UTC), right ascension, declination (deg), magnitude or
+/// NaN]` each, one object a row, named `object` and a number.
+pub fn tdm_text(
+    observations: &[f64],
+    created_jd_utc: f64,
+    sensor: &str,
+    object: &str,
+) -> EngineResult<String> {
+    let segments = observations
+        .chunks(4)
+        .enumerate()
+        .map(|(index, row)| {
+            Ok(asterope_io::TdmSegment {
+                sensor: sensor.to_string(),
+                object: format!("{object} {}", index + 1),
+                observations: vec![asterope_io::AngleObservation {
+                    time: utc_of(param(row, 0)?)?,
+                    ra_deg: param(row, 1)?,
+                    dec_deg: param(row, 2)?,
+                    mag: row.get(3).copied().filter(|mag| mag.is_finite()),
+                }],
+            })
+        })
+        .collect::<EngineResult<Vec<_>>>()?;
+    Ok(asterope_io::Tdm {
+        originator: "ASTEROPE".into(),
+        created: utc_of(created_jd_utc)?,
+        segments,
+    }
+    .text())
+}
+
+/// IOD lines of the same positions, from ground station `station`, with
+/// the time known to `time_sigma` seconds and the position to
+/// `position_sigma_deg`.
+pub fn iod_text(
+    observations: &[f64],
+    station: u32,
+    time_sigma: f64,
+    position_sigma_deg: f64,
+) -> EngineResult<String> {
+    let mut out = String::new();
+    for row in observations.chunks(4) {
+        let line = asterope_io::IodObservation {
+            object: 0,
+            designation: String::new(),
+            station: u16::try_from(station).map_err(|_| "the station number has four digits")?,
+            conditions: 'G',
+            time: utc_of(param(row, 0)?)?,
+            time_sigma,
+            ra_deg: param(row, 1)?,
+            dec_deg: param(row, 2)?,
+            position_sigma_deg,
+            mag: row.get(3).copied().filter(|mag| mag.is_finite()),
+        }
+        .line();
+        out += line.trim_end();
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// `[cross-boresight, roll, total]` error in arcseconds between two quaternions.
 pub fn attitude_error_arcsec(estimate: &[f64], truth: &[f64]) -> EngineResult<Vec<f64>> {
     let quat = |v: &[f64]| -> EngineResult<Quat> {
@@ -1376,18 +1777,14 @@ pub fn parity_digest() -> EngineResult<String> {
     for pixel in engine.frame()? {
         feed(&pixel.to_le_bytes());
     }
-    // The second radial coefficient joined the solution in 0.2, in a place
-    // that was empty before. The digest goes on covering the values it was
-    // recorded over, so that place is read as it was.
-    let recorded = solution.iter().enumerate().map(
-        |(place, value)| {
-            if place == 31 {
-                f64::NAN
-            } else {
-                *value
-            }
-        },
-    );
+    // The second radial coefficient joined the solution in 0.2, after the
+    // values the digest was recorded over. It is passed over here, so the
+    // digest goes on covering what it covered.
+    let recorded = solution
+        .iter()
+        .enumerate()
+        .filter(|(place, _)| *place != 33)
+        .map(|(_, value)| *value);
     for value in detected.iter().copied().chain(recorded) {
         feed(&value.to_bits().to_le_bytes());
     }
@@ -1844,6 +2241,177 @@ mod tests {
         bad[14] = 0.0;
         assert!(engine.mission(&bad).is_err());
         assert!(engine.mission(&away[..5]).is_err());
+
+        // A second head looking down sees the Earth all the way round, and
+        // changes nothing for the first: there is always one head clear
+        // when the first is, and none when it is not.
+        let mut two = away.to_vec();
+        two.extend([0.0, 0.0, -1.0]);
+        let pair = engine.mission(&two).unwrap();
+        assert_eq!(pair[8], 2.0);
+        assert_eq!(pair[..8], report[..8]);
+        let first_blinded = report[2] + report[3] + report[4];
+        assert!((pair[9] - first_blinded).abs() < 1e-12, "{}", pair[9]);
+        assert_eq!(pair[10], report[6]);
+        assert!((0..samples).all(|i| pair[MISSION_HEADER + i * MISSION_FIELDS + 9] == 2.0));
+        // Two heads at right angles are clear together more often than one.
+        let mut across = away.to_vec();
+        across.extend([0.0, 1.0, 0.0]);
+        let across = engine.mission(&across).unwrap();
+        assert!(across[9] < first_blinded);
+        assert_eq!(report[8], 1.0);
+        assert!(engine.mission(&[&away[..], &[0.0, 0.0]].concat()).is_err());
+        assert!(engine.mission(&[&away[..], &[0.0; 12]].concat()).is_err());
+    }
+
+    #[test]
+    fn mission_follows_a_two_line_element_set() {
+        let engine = Engine::new(2000.0).unwrap();
+        let line1 = "1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2927";
+        let line2 = "2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537";
+        // From the epoch of the set, 20 September 2008, looking up.
+        let spec = [
+            0.0,
+            0.0,
+            0.0,
+            2_454_730.02,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            35.0,
+            25.0,
+            10.0,
+            1.0,
+            10.0,
+        ];
+        let report = engine.mission_tle(line1, line2, &spec).unwrap();
+        let samples = report[1] as usize;
+        assert_eq!(report.len(), MISSION_HEADER + samples * MISSION_FIELDS);
+        assert!(
+            (report[0] / 60.0 - 91.6).abs() < 0.2,
+            "period {}",
+            report[0]
+        );
+        // Looking away from the Earth, its limb is never near, and the
+        // camera turns once a revolution.
+        assert_eq!(report[3], 0.0);
+        assert!(
+            (report[7] - 360.0 / report[0]).abs() < 0.002,
+            "{}",
+            report[7]
+        );
+        let limb = |i: usize| report[MISSION_HEADER + i * MISSION_FIELDS + 2];
+        assert!(
+            (0..samples).all(|i| (limb(i) - 108.5).abs() < 1.0),
+            "{}",
+            limb(0)
+        );
+        // The declination of the boresight stays within the inclination.
+        let dec = |i: usize| report[MISSION_HEADER + i * MISSION_FIELDS + 7];
+        let reach = (0..samples).map(|i| dec(i).abs()).fold(0.0, f64::max);
+        assert!((reach - 51.64).abs() < 0.6, "{reach}");
+
+        assert!(engine
+            .mission_tle(line1, &line2.replace("51.6416", "51.6417"), &spec)
+            .is_err());
+    }
+
+    #[test]
+    fn a_streak_in_the_frame_is_reported_as_an_object() {
+        let mut engine = Engine::new(2000.0).unwrap();
+        engine
+            .configure(1024, 1024, 14.0, &[0.0; 5], 0.0, false)
+            .unwrap();
+        engine
+            .render(83.822, -5.391, 12.0, &default_sensor(), 5.0)
+            .unwrap();
+        let mut pixels = engine.frame().unwrap().to_vec();
+        // From (300, 420) to (380, 480): 100 pixels long, as wide as a star.
+        let (start, end) = ((300.0f64, 420.0f64), (380.0f64, 480.0f64));
+        let (length, sigma) = (100.0f64, 1.2f64);
+        let (ax, ay) = ((end.0 - start.0) / length, (end.1 - start.1) / length);
+        for y in 400..500usize {
+            for x in 280..400usize {
+                let (dx, dy) = (x as f64 - start.0, y as f64 - start.1);
+                let (along, across) = (dx * ax + dy * ay, dy * ax - dx * ay);
+                let edge = |d: f64| 1.0 / (1.0 + (-d / (0.6 * sigma)).exp());
+                let value = 400.0
+                    * edge(along)
+                    * edge(length - along)
+                    * (-0.5 * across * across / (sigma * sigma)).exp();
+                let pixel = &mut pixels[y * 1024 + x];
+                *pixel = pixel.saturating_add(value as u16);
+            }
+        }
+        engine.load_frame(&pixels).unwrap();
+        let solver = default_solver();
+        engine.detect(&solver).unwrap();
+        let solution = engine.identify(&solver).unwrap();
+        assert_eq!(solution[0], 1.0);
+        let matches: Vec<f64> = solution[SOLUTION_HEADER..]
+            .chunks(MATCH_FIELDS)
+            .flat_map(|m| [m[0], m[2]])
+            .collect();
+        let intrinsics = [
+            solution[24],
+            solution[25],
+            solution[26],
+            solution[27],
+            solution[28],
+            solution[32],
+            0.0,
+        ];
+        let found = engine
+            .rso(&solver, &solution[5..9], &intrinsics, &[0.1, 0.0], &matches)
+            .unwrap();
+        assert_eq!(found.len(), RSO_HEADER + RSO_FIELDS);
+        assert_eq!(found[0], 1.0);
+        let object = &found[RSO_HEADER..];
+        let near = |x: f64, y: f64, to: (f64, f64)| (x - to.0).hypot(y - to.1) < 1.0;
+        assert!(
+            (near(object[9], object[10], start) && near(object[11], object[12], end))
+                || (near(object[9], object[10], end) && near(object[11], object[12], start)),
+            "{object:?}"
+        );
+        assert!(object[7].is_finite() && object[8] > 50.0 && object[13] == 0.0);
+        // 100 pixels of 49.2 arcseconds in a tenth of a second.
+        assert!((object[6] / 49_219.0 - 1.0).abs() < 0.02, "{}", object[6]);
+
+        let rows = [2_460_400.5, object[4], object[5], object[7]];
+        let message = tdm_text(&rows, 2_460_401.0, "CAMERA", "OBJECT").unwrap();
+        let read = asterope_io::Tdm::parse(&message).unwrap();
+        assert_eq!(read.segments.len(), 1);
+        assert_eq!(read.segments[0].object, "OBJECT 1");
+        assert!((read.segments[0].observations[0].ra_deg - object[4]).abs() < 1e-8);
+        let line = iod_text(&rows, 4171, 0.01, 0.002).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        asterope_io::IodObservation::parse(line.trim_end()).unwrap();
+        assert!(engine
+            .rso(&solver, &solution[5..9], &intrinsics, &[0.0, 0.0], &[])
+            .is_err());
+    }
+
+    #[test]
+    fn another_catalog_replaces_the_built_in_one() {
+        let mut engine = Engine::new(2000.0).unwrap();
+        let built_in = engine.catalog_size();
+        assert!(engine.set_catalog(b"not a catalog").is_err());
+        assert_eq!(engine.catalog_size(), built_in);
+        assert!((engine.catalog_limit() - 6.5).abs() < 0.01);
+        // The deeper catalog the workbench fetches.
+        let deep = include_bytes!("../../../data/hip80.astc");
+        engine.set_catalog(deep).unwrap();
+        assert!(engine.catalog_size() > 4 * built_in);
+        assert!((engine.catalog_limit() - 8.0).abs() < 0.01);
+        assert!(
+            engine.frame().is_err(),
+            "the camera is to be configured again"
+        );
+        engine.set_catalog(&[]).unwrap();
+        assert_eq!(engine.catalog_size(), built_in);
     }
 
     #[test]

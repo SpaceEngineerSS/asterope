@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
 
 import { NumberField, Section, Toggle } from '../components/controls';
@@ -8,6 +8,7 @@ import type { SoloLayer } from '../components/PipelineStrip';
 import { SensorView } from '../components/SensorView';
 import { SolutionPanel } from '../components/SolutionPanel';
 import { MAX_SIDE } from '../image/decode';
+import { julianDateUtc } from '../lib/time';
 import {
   SAMPLES,
   loadImageFile,
@@ -16,6 +17,7 @@ import {
   setImageCamera,
   setImageMirrored,
   setImageSolver,
+  setStreaks,
   setStretch,
   setUnknownFov,
   stopImageSearch,
@@ -25,8 +27,10 @@ import type { AppState } from '../state/store';
 const ACCEPT = '.png,.jpg,.jpeg,.fits,.fit,.fts,image/png,image/jpeg';
 
 export function ImageBench({ state }: { state: AppState }) {
-  const { camera, solver, frame, busy, error, fileName, binning, fovSource, autoTolerance, unknownFov, mirrored, progress } =
+  const { camera, solver, frame, busy, error, fileName, binning, fovSource, autoTolerance, unknownFov, mirrored, progress, streaks } =
     state.image;
+  const timed = julianDateUtc(streaks.time) !== null;
+  const timeId = useId();
   const [highlight, setHighlight] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const [solo, setSolo] = useState<SoloLayer | null>(null);
@@ -143,6 +147,38 @@ export function ImageBench({ state }: { state: AppState }) {
             onChange={(patternStars) => { setImageSolver({ patternStars }); }} />
         </Section>
 
+        <Section title="Streaks" aside={streaks.measure ? 'measured' : 'off'}>
+          <Toggle label="Measure what crossed the field" checked={streaks.measure}
+            onChange={(measure) => { setStreaks({ measure }); }} />
+          {streaks.measure ? (
+            <>
+              <NumberField label="Exposure" value={streaks.exposure} min={0.001} max={600} step={0.01} digits={3} unit="s"
+                title="Length of the exposure; the rate of an object is its streak over this time"
+                onChange={(exposure) => { setStreaks({ exposure }); }} />
+              <div className="field field--wide">
+                <label htmlFor={timeId}>Time (UTC)</label>
+                <div className="field__input">
+                  <input
+                    id={timeId}
+                    type="text"
+                    value={streaks.time}
+                    placeholder="2026-03-04T05:06:07"
+                    spellCheck={false}
+                    aria-invalid={streaks.time !== '' && !timed}
+                    title="Middle of the exposure. It places the planets and dates the observation files."
+                    onChange={(event) => { setStreaks({ time: event.currentTarget.value }); }}
+                  />
+                </div>
+              </div>
+              <p className="hint">
+                {streaks.time !== '' && !timed
+                  ? 'Not a time: write it as YYYY-MM-DDThh:mm:ss.'
+                  : 'The camera is taken to be at rest against the stars. Stars below the catalog are not known: two of them close together are reported as an object.'}
+              </p>
+            </>
+          ) : null}
+        </Section>
+
         <OverlayControls bench="image" overlay={state.overlay.image} />
 
         <Section title="Limits">
@@ -180,6 +216,7 @@ export function ImageBench({ state }: { state: AppState }) {
         progress={progress}
         onStop={stopImageSearch}
         exportName={(fileName ?? 'frame').replace(/\.[^.]+$/, '')}
+        annotation={{ overlay: state.overlay.image, stretch: state.stretch, distortion: camera.distortion }}
       />
       <PipelineStrip frame={frame} solo={solo} onSolo={setSolo} />
     </div>

@@ -5,8 +5,10 @@
   "type": "module",
   "scripts": {
     "wasm": "wasm-pack build ../crates/asterope-wasm --target web --release --no-pack --out-dir ../../web/src/wasm",
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "catalogs": "node scripts/copy-catalogs.mjs",
+    "contrast": "node scripts/check-contrast.mjs",
+    "dev": "node scripts/copy-catalogs.mjs && vite",
+    "build": "node scripts/copy-catalogs.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",

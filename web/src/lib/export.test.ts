@@ -67,6 +67,7 @@ function frame(pointing: { raDeg: number; decDeg: number; rollDeg: number } | nu
     },
     field: [],
     wcs: q && keywords(q, camera),
+    rso: null,
     truth: [],
     truthPointing: null,
     truthQ: null,

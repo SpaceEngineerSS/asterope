@@ -12,6 +12,9 @@ function transferables(job: Job): Transferable[] {
   if (job.kind === 'fits') {
     return [job.bytes];
   }
+  if (job.kind === 'catalog' && job.bytes) {
+    return [job.bytes];
+  }
   return [];
 }
 

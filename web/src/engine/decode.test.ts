@@ -3,10 +3,14 @@ import { describe, expect, it } from 'vitest';
 import {
   TRIAL_FIELDS,
   decodeDetect,
+  decodeMission,
+  decodeRso,
+  decodeTrackEvent,
   decodeSensor,
   decodeSolve,
   decodeSolver,
   decodeTrials,
+  encodeMission,
   encodeSensor,
   encodeSolver,
 } from './decode';
@@ -97,7 +101,7 @@ describe('decodeDetect', () => {
 
 describe('decodeSolve', () => {
   const header = (solved: number): number[] => {
-    const h = new Array<number>(33).fill(NaN);
+    const h = new Array<number>(34).fill(NaN);
     h[0] = solved;
     h[1] = 3;
     h[2] = 1;
@@ -151,5 +155,74 @@ describe('decodeTrials', () => {
     expect(outcomes.map((o) => o.trial)).toEqual([40, 41]);
     expect(outcomes[0]?.class).toBe('falsePositive');
     expect(outcomes[0]?.pointing).toEqual({ raDeg: 10, decDeg: -20, rollDeg: 30 });
+  });
+});
+
+describe('decodeSolve, the second coefficient and the tracking event', () => {
+  it('reads them from places of their own', () => {
+    const h = new Array<number>(34).fill(NaN);
+    [0, 3, 1, 1, 0].forEach((value, i) => {
+      h[i] = value;
+    });
+    h[23] = 0;
+    h[24] = 4000;
+    h[25] = 4000;
+    h[26] = 511.5;
+    h[27] = 511.5;
+    h[28] = -0.1;
+    h[29] = 14;
+    // A tracked frame: the event is in place 31 and must not be taken for a coefficient.
+    h[31] = 1;
+    h[32] = 0;
+    expect(decodeSolve(h).intrinsics.k2).toBe(0);
+    expect(decodeTrackEvent(h)).toBe('tracked');
+    h[33] = 0.02;
+    expect(decodeSolve(h).intrinsics.k2).toBe(0.02);
+  });
+});
+
+describe('decodeMission', () => {
+  it('reads the further heads as base-4 digits', () => {
+    const header = [5700, 2, 0.5, 0, 0, 0.25, 60, 0.063, 3, 0.5, 60];
+    // Second head blinded by the Earth (2), third by the Moon (3): 2 + 4 * 3.
+    const samples = [0, 100, 60, 90, 0, 0, 10, 20, 30, 14, 60, 20, 70, 95, 1, 1, 11, 21, 31, 0];
+    const report = decodeMission([...header, ...samples]);
+    expect(report.heads).toBe(3);
+    expect(report.noneClear).toBe(0.5);
+    expect(report.longestNoneClearSeconds).toBe(60);
+    expect(report.samples[0]?.others).toEqual(['earth', 'moon']);
+    expect(report.samples[1]?.others).toEqual(['none', 'none']);
+    expect(report.samples[1]?.blinder).toBe('sun');
+    expect(() => decodeMission([...header, ...samples.slice(1)])).toThrow(RangeError);
+  });
+
+  it('writes the further heads after the plan', () => {
+    const spec = {
+      altitudeKm: 550, inclinationDeg: 53, nodeDeg: 40, julianDate: 2460400.5,
+      boresight: [0, 0, 1] as [number, number, number], spinDeg: [0, 0, 0] as [number, number, number],
+      sunExclusionDeg: 35, earthLimbExclusionDeg: 25, moonExclusionDeg: 10, orbits: 1, stepSeconds: 10,
+      tle: null, heads: [[0, 1, 0] as [number, number, number]],
+    };
+    expect(Array.from(encodeMission(spec))).toEqual([550, 53, 40, 2460400.5, 0, 0, 1, 0, 0, 0, 35, 25, 10, 1, 10, 0, 1, 0]);
+    expect(encodeMission({ ...spec, heads: [] })).toHaveLength(15);
+  });
+});
+
+describe('decodeRso', () => {
+  it('reads the objects and what else the streaks were', () => {
+    const object = [10, 20, 11, 21, 10.5, 20.5, 49000, NaN, 120, 300, 420, 380, 480, 0];
+    const result = decodeRso([1, 4, 1, 2, 0, ...object]);
+    expect(result).toMatchObject({ starTrails: 4, planets: 1, particleTracks: 2, cutByEdge: 0 });
+    expect(result.objects).toHaveLength(1);
+    expect(result.objects[0]).toMatchObject({
+      endsDeg: [[10, 20], [11, 21]],
+      middleDeg: [10.5, 20.5],
+      rateArcsecS: 49000,
+      magnitude: null,
+      endsPx: [[300, 420], [380, 480]],
+      directionKnown: false,
+    });
+    expect(decodeRso([0, 0, 0, 0, 0]).objects).toEqual([]);
+    expect(() => decodeRso([1, 0, 0, 0, 0])).toThrow(RangeError);
   });
 });

@@ -247,3 +247,228 @@ test('every bench fits a phone screen without sideways scrolling', async ({ page
     expect(width, `${tab} is ${width} px wide`).toBeLessThanOrEqual(390);
   }
 });
+
+async function saved(page: Page, click: () => Promise<void>): Promise<Buffer> {
+  const download = page.waitForEvent('download');
+  await click();
+  const { readFile } = await import('node:fs/promises');
+  return readFile(await (await download).path());
+}
+
+/** Width and height in the header of a PNG. */
+function pngSize(bytes: Buffer): [number, number] {
+  expect(bytes.subarray(1, 4).toString('latin1')).toBe('PNG');
+  return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+}
+
+test('the deeper catalog is fetched on request, and its absence is said', async ({ page }) => {
+  const catalog = page.getByTestId('catalog');
+  await expect(catalog).toContainText('V ≤ 6.5');
+  await expect(catalog).toContainText('8 870');
+
+  // The site without the file: the built-in catalog stays and the masthead says why.
+  await page.route('**/catalogs/hip80.astc', (route) => route.fulfill({ status: 404, body: 'not here' }));
+  await page.getByRole('button', { name: 'load V 8' }).click();
+  await expect(page.locator('.notice--bar')).toContainText('could not be loaded (HTTP 404)');
+  await expect(page.locator('.notice--bar')).toContainText('built-in V 6.5 catalog stays in use');
+  await expect(catalog).toContainText('V ≤ 6.5');
+  await expect(status(page)).toHaveText('LOCK');
+
+  // A file that is not a catalog changes nothing either.
+  await page.unroute('**/catalogs/hip80.astc');
+  await page.route('**/catalogs/hip80.astc', (route) => route.fulfill({ status: 200, body: 'not a catalog' }));
+  await page.getByRole('button', { name: 'load V 8' }).click();
+  await expect(page.locator('.notice--bar')).toContainText('could not be loaded');
+  await expect(catalog).toContainText('8 870');
+
+  // And the site as it is built.
+  await page.unroute('**/catalogs/hip80.astc');
+  await page.getByRole('button', { name: 'load V 8' }).click();
+  await expect(catalog).toContainText('V ≤ 8.0', { timeout: 60_000 });
+  await expect(catalog).toContainText('41 394');
+  await expect(page.locator('.notice--bar')).toHaveCount(0);
+  await idle(page);
+  await expect(status(page)).toHaveText('LOCK');
+  await expect(page.locator('.data--stars')).toContainText('Rigel');
+  await page.getByRole('button', { name: 'use V 6.5' }).click();
+  await expect(catalog).toContainText('V ≤ 6.5', { timeout: 60_000 });
+  await idle(page);
+  await expect(status(page)).toHaveText('LOCK');
+});
+
+test('a streak in a real frame is reported and written as a tracking message', async ({ page }) => {
+  await page.getByRole('button', { name: 'Image', exact: true }).click();
+  await page.getByRole('button', { name: 'Meteor camera, Arizona, 27 April 2023' }).click();
+  await expect(page.locator('.data--stars')).toContainText('Arcturus', { timeout: 60_000 });
+  await idle(page);
+  await expect(page.locator('.rso')).toHaveCount(0);
+
+  await page.locator('.toggle', { hasText: 'Measure what crossed the field' }).click();
+  const panel = page.locator('.rso');
+  await expect(panel).toContainText('moved against the stars', { timeout: 60_000 });
+  await idle(page);
+  // The frame holds a meteor: at least one streak that no star accounts for.
+  expect(await panel.locator('.data--rso tbody tr').count()).toBeGreaterThanOrEqual(1);
+  await expect(page.locator('.sensor__canvas')).toHaveAttribute('aria-label', /streaks? moved against the stars/);
+  const tdm = panel.getByRole('button', { name: 'TDM' });
+  await expect(tdm).toBeDisabled();
+
+  // Not a time: said, and no file.
+  await setField(page, 'Time \\(UTC\\)', 'yesterday');
+  await expect(page.locator('.hint', { hasText: 'Not a time' })).toBeVisible();
+  await expect(tdm).toBeDisabled();
+
+  await setField(page, 'Time \\(UTC\\)', '2023-04-27T08:50:28');
+  await idle(page);
+  await expect(tdm).toBeEnabled({ timeout: 60_000 });
+  const message = (await saved(page, () => tdm.click())).toString('utf8');
+  expect(message).toContain('CCSDS_TDM_VERS = 2.0');
+  expect(message).toContain('ANGLE_TYPE = RADEC');
+  expect(message).toMatch(/ANGLE_1 = 2023-04-27T08:50:28\.000000 \d+\.\d+/);
+  const lines = (await saved(page, () => panel.getByRole('button', { name: 'IOD' }).click())).toString('utf8').trim().split('\n');
+  expect(lines.length).toBeGreaterThanOrEqual(1);
+  expect(lines[0]).toMatch(/^00000 {11}0000 G 20230427085028000 /);
+
+  // The world coordinates of the same frame carry the wide lens.
+  const wcs = (await saved(page, () => page.getByRole('button', { name: 'WCS', exact: true }).click())).toString('utf8');
+  expect(wcs).toContain("'RA---ARC-SIP'");
+  expect(wcs).toMatch(/^A_ORDER *=/m);
+});
+
+test('the frame is saved as a picture with its layers and telemetry', async ({ page }) => {
+  await expect(status(page)).toHaveText('LOCK');
+  const png = page.getByRole('button', { name: 'PNG', exact: true });
+  const plain = await saved(page, () => png.click());
+  // The frame, and a strip of 44 pixels under it.
+  expect(pngSize(plain)).toEqual([1024, 1068]);
+
+  await page.locator('.toggle', { hasText: 'Constellations' }).click();
+  await page.locator('.toggle', { hasText: 'Messier' }).click();
+  const layered = await saved(page, () => png.click());
+  expect(pngSize(layered)).toEqual([1024, 1068]);
+  expect(layered.equals(plain)).toBe(false);
+
+  // Read back in the page: the strip is the ground colour with text on it, and the layers changed the image.
+  const read = async (bytes: Buffer) =>
+    page.evaluate(async (base64) => {
+      const blob = await (await fetch(`data:image/png;base64,${base64}`)).blob();
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('no canvas');
+      context.drawImage(bitmap, 0, 0);
+      const strip = context.getImageData(0, 1024, 1024, 44).data;
+      let ground = 0;
+      let ink = 0;
+      for (let i = 0; i < strip.length; i += 4) {
+        const [r, g, b] = [strip[i] ?? 0, strip[i + 1] ?? 0, strip[i + 2] ?? 0];
+        if (Math.abs(r - 11) <= 2 && Math.abs(g - 12) <= 2 && Math.abs(b - 12) <= 2) ground += 1;
+        if (g > 150) ink += 1;
+      }
+      const image = context.getImageData(0, 0, 1024, 1024).data;
+      let sum = 0;
+      for (let i = 0; i < image.length; i += 4) sum += (image[i] ?? 0) + (image[i + 1] ?? 0) + (image[i + 2] ?? 0);
+      return { ground: ground / (1024 * 44), ink, sum };
+    }, bytes.toString('base64'));
+  const [before, after] = [await read(plain), await read(layered)];
+  expect(before.ground).toBeGreaterThan(0.8);
+  expect(before.ink).toBeGreaterThan(200);
+  expect(after.sum).toBeGreaterThan(before.sum);
+});
+
+test('a sweep fills the summary, goes on beside the mission bench, and says what stopped it', async ({ page }) => {
+  await page.getByRole('button', { name: 'Validation', exact: true }).click();
+  const summary = page.locator('.strip--summary');
+  const cell = (label: string) =>
+    summary.locator('.strip__cell', { has: page.locator('.strip__label', { hasText: new RegExp(`^${label}$`) }) });
+  await expect(cell('Sweep: Read noise').locator('.strip__value')).toHaveText('—');
+  await expect(cell('Lock').locator('.strip__detail')).toHaveText('not run');
+
+  const stress = page.locator('.suite').nth(3);
+  await stress.locator('select').nth(1).selectOption('50');
+  await stress.getByRole('button', { name: 'Run' }).click();
+  const bar = stress.getByRole('progressbar');
+  await expect(bar).toHaveAttribute('aria-valuenow', /^[1-9]/, { timeout: 120_000 });
+  await expect(cell('Sweep: Read noise').locator('.strip__value')).not.toHaveText('—');
+  await expect(cell('Sweep false locks').locator('.strip__value')).toHaveText('0');
+  // The suites that did not run stay empty.
+  await expect(cell('Centroid').locator('.strip__value')).toHaveText('—');
+
+  // The mission bench works on an engine of its own: the sweep goes on.
+  const reached = Number(await bar.getAttribute('aria-valuenow'));
+  await page.getByRole('button', { name: 'Mission', exact: true }).click();
+  await expect(page.locator('.strip__cell', { hasText: 'Period' }).locator('.strip__value')).toHaveText(/^95.[67] min$/);
+  await setField(page, 'Tilt', '60');
+  await page.getByRole('button', { name: 'Validation', exact: true }).click();
+  await expect(stress.getByRole('button', { name: 'Stop' })).toBeVisible();
+  await expect(stress.locator('.notice')).toHaveCount(0);
+  await expect
+    .poll(async () => Number(await bar.getAttribute('aria-valuenow')), { timeout: 120_000 })
+    .toBeGreaterThan(reached);
+
+  // A new frame on the synthetic bench needs the engine: the sweep stops and says who took it.
+  await page.getByRole('button', { name: 'Synthetic', exact: true }).click();
+  await setField(page, 'Seed', '7');
+  await idle(page);
+  await page.getByRole('button', { name: 'Validation', exact: true }).click();
+  await expect(stress.locator('.notice')).toContainText('the Synthetic bench took the engine');
+  await expect(stress.getByRole('button', { name: 'Run' })).toBeVisible();
+});
+
+test('the mission bench follows an element set and several heads', async ({ page }) => {
+  await page.getByRole('button', { name: 'Mission', exact: true }).click();
+  const period = page.locator('.strip__cell', { hasText: 'Period' });
+  await expect(period.locator('.strip__value')).toHaveText(/^95.[67] min$/);
+
+  await setField(page, 'Year', '2008');
+  await setField(page, 'Month', '9');
+  await setField(page, 'Day', '20');
+  const elements = page.getByLabel('Two-line element set');
+  await elements.fill('not an element set');
+  await expect(page.locator('.hint', { hasText: 'not the two lines' })).toBeVisible();
+  await expect(period.locator('.strip__detail')).toHaveText('550 km');
+
+  await elements.fill(
+    [
+      'ISS (ZARYA)',
+      '1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2927',
+      '2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537',
+    ].join('\n'),
+  );
+  await expect(period.locator('.strip__value')).toHaveText(/^91.[56] min$/);
+  await expect(period.locator('.strip__detail')).toHaveText('element set');
+  const span = page.locator('.panel--right .group').nth(0);
+  const share = (label: string) =>
+    span.locator('tr', { has: page.locator('th', { hasText: new RegExp(`^${label}$`) }) }).locator('td');
+  await expect(share('Blinded by the Earth')).toHaveText('0.0 %');
+
+  // A set with a changed digit fails its check and is said to.
+  await elements.fill(
+    [
+      '1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2927',
+      '2 25544  51.6417 247.4627 0006703 130.5360 325.0288 15.72125391563537',
+    ].join('\n'),
+  );
+  await expect(page.locator('.fault')).toBeVisible();
+  await elements.fill('');
+  await expect(page.locator('.fault')).toHaveCount(0);
+  await expect(period.locator('.strip__value')).toHaveText(/^95.[67] min$/);
+
+  // A second head looking down sees the Earth all the way round.
+  await expect(share('No head clear')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Add a head' }).click();
+  await setField(page, 'Head 2 tilt', '180');
+  await expect(share('No head clear')).toHaveText(/^\d+\.\d %$/);
+  const firstBlind = 100 - Number.parseFloat(await share('Clear').innerText());
+  expect(Math.abs(Number.parseFloat(await share('No head clear').innerText()) - firstBlind)).toBeLessThan(0.2);
+  // One across the track is clear when the first is not, some of the time.
+  await setField(page, 'Head 2 tilt', '90');
+  await setField(page, 'Head 2 toward', '0');
+  await expect
+    .poll(async () => Number.parseFloat(await share('No head clear').innerText()))
+    .toBeLessThan(firstBlind);
+  await page.getByRole('button', { name: 'Remove' }).click();
+  await expect(share('No head clear')).toHaveCount(0);
+});

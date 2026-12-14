@@ -129,6 +129,34 @@ impl Engine {
         js(self.inner.mission(spec))
     }
 
+    #[wasm_bindgen(js_name = missionTle)]
+    pub fn mission_tle(&self, line1: &str, line2: &str, spec: &[f64]) -> Result<Vec<f64>, JsError> {
+        js(self.inner.mission_tle(line1, line2, spec))
+    }
+
+    #[wasm_bindgen(js_name = setCatalog)]
+    pub fn set_catalog(&mut self, bytes: &[u8]) -> Result<(), JsError> {
+        self.inner
+            .set_catalog(bytes)
+            .map_err(|message| JsError::new(&message))
+    }
+
+    #[wasm_bindgen(js_name = catalogLimit)]
+    pub fn catalog_limit(&self) -> f64 {
+        self.inner.catalog_limit()
+    }
+
+    pub fn rso(
+        &self,
+        solver: &[f64],
+        q: &[f64],
+        intrinsics: &[f64],
+        timing: &[f64],
+        matches: &[f64],
+    ) -> Result<Vec<f64>, JsError> {
+        js(self.inner.rso(solver, q, intrinsics, timing, matches))
+    }
+
     #[wasm_bindgen(js_name = stackReset)]
     pub fn stack_reset(&mut self) {
         self.inner.stack_reset();
@@ -241,6 +269,28 @@ pub fn wcs_text(
     bottom_first: bool,
 ) -> Result<String, JsError> {
     engine::wcs_text(q, intrinsics, width, height, bottom_first)
+        .map_err(|error| JsError::new(&error))
+}
+
+#[wasm_bindgen(js_name = tdmText)]
+pub fn tdm_text(
+    observations: &[f64],
+    created_jd_utc: f64,
+    sensor: &str,
+    object: &str,
+) -> Result<String, JsError> {
+    engine::tdm_text(observations, created_jd_utc, sensor, object)
+        .map_err(|error| JsError::new(&error))
+}
+
+#[wasm_bindgen(js_name = iodText)]
+pub fn iod_text(
+    observations: &[f64],
+    station: u32,
+    time_sigma: f64,
+    position_sigma_deg: f64,
+) -> Result<String, JsError> {
+    engine::iod_text(observations, station, time_sigma, position_sigma_deg)
         .map_err(|error| JsError::new(&error))
 }
 

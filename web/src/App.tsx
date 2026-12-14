@@ -1,6 +1,6 @@
 import { BENCHES } from './data/benches';
 import { integer } from './lib/format';
-import { setTab, useAppState } from './state/store';
+import { setTab, useAppState, loadDeepCatalog } from './state/store';
 import type { Tab } from './state/store';
 import { DesignBench } from './views/DesignBench';
 import { ImageBench } from './views/ImageBench';
@@ -43,10 +43,38 @@ export function App() {
             </button>
           ))}
         </nav>
-        <p className="masthead__meta">
-          {state.ready ? `Hipparcos ${integer(state.catalogSize)} stars · V ≤ 6.5 · ICRS J2000` : 'Loading engine'}
+        <p className="masthead__meta" aria-live="polite">
+          {state.ready ? (
+            <>
+              <span data-testid="catalog">
+                Hipparcos {integer(state.catalogSize)} stars &middot; V &le; {state.catalog.limit.toFixed(1)} &middot; ICRS J2000
+              </span>
+              <button
+                type="button"
+                className="link masthead__switch"
+                disabled={state.catalog.loading}
+                title={
+                  state.catalog.which === 'deep'
+                    ? 'Go back to the catalog built into the engine'
+                    : 'Fetch the Hipparcos stars to V 8 (1 MB), for fields narrower than about 8 degrees'
+                }
+                onClick={() => {
+                  void loadDeepCatalog(state.catalog.which !== 'deep');
+                }}
+              >
+                {state.catalog.loading ? 'loading' : state.catalog.which === 'deep' ? 'use V 6.5' : 'load V 8'}
+              </button>
+            </>
+          ) : (
+            'Loading engine'
+          )}
         </p>
       </header>
+      {state.catalog.problem ? (
+        <p className="notice notice--bar" role="status">
+          {state.catalog.problem}
+        </p>
+      ) : null}
       {state.fatal ? (
         <main className="fatal">
           <h2>The engine failed to start</h2>

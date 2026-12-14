@@ -262,6 +262,7 @@ export function SyntheticBench({ state }: { state: AppState }) {
         onHighlight={setHighlight}
         exportName={`asterope-seed-${seed}`}
         shareLink={syntheticShareLink}
+        annotation={{ overlay: state.overlay.synthetic, stretch: state.stretch, distortion: camera.distortion }}
       />
       <PipelineStrip frame={frame} solo={solo} onSolo={setSolo} />
     </div>

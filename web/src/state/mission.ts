@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 import type { MissionReport } from '../engine/types';
 import { missionSpec } from '../lib/mission';
 import type { MissionSetup } from '../lib/mission';
-import { appState, claimEngine, setPointing, setTab } from './store';
+import { appState, setPointing, setTab, sideEngine } from './store';
 
 export interface MissionState {
   setup: MissionSetup;
@@ -28,6 +28,8 @@ let state: MissionState = {
     earthLimbExclusionDeg: 25,
     moonExclusionDeg: 10,
     orbits: 1,
+    tle: '',
+    heads: [],
   },
   report: null,
   error: null,
@@ -68,8 +70,8 @@ export function evaluateMission(): void {
   }
   evaluating = true;
   stale = false;
-  // Geometry only: the frame held by another bench stays valid.
-  claimEngine('mission').submit({ kind: 'mission', spec: missionSpec(state.setup) }, (response) => {
+  // Geometry only: it runs beside whatever the first engine is doing.
+  sideEngine().submit({ kind: 'mission', spec: missionSpec(state.setup) }, (response) => {
     evaluating = false;
     if (response.type === 'mission') {
       update({ report: response.report, error: null });

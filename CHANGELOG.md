@@ -82,6 +82,39 @@ emulated Cortex-M7.
 - `StarTracker::set_camera`, for a camera from a calibration.
 - Feature `soft-float`, for the interpreter Miri.
 
+### Workbench
+
+- The Image bench measures what crossed the field when it is given the
+  exposure time: objects in cyan with the sky position of each end, star
+  trails, planets and particle tracks left out, and the positions as a
+  tracking data message and IOD lines once the time is entered.
+- The catalog to V 8 is fetched on request (1 MB); when it cannot be had
+  the built-in one stays and the masthead says why. The validation suites
+  keep to the built-in catalog.
+- Layers: constellation figures and Messier objects, from sources without
+  a copyleft or share-alike licence (`data/PROVENANCE.md`).
+- Any frame is saved as a picture with the layers that are on and a strip
+  of telemetry.
+- Mission bench: the orbit of a two-line element set, followed with SGP4,
+  and up to four heads on one body with the share of time none is clear.
+- Validation bench: one strip over the suites with what each has shown,
+  filled by whichever ran. The Design and Mission benches work on an
+  engine of their own and no longer end a running suite; a bench that does
+  need the engine ends it, and the suite says which.
+- EXIF: a focal length stored as a fraction is read as one (it was read
+  as its offset), the field of view also comes from the focal length with
+  the focal-plane resolution, and it is scaled to the image width by its
+  tangent. An image a browser did not turn upright is turned.
+- Text colours stand at least 4.5 to 1 against their grounds
+  (`npm run contrast`); the frame has a description for a reader who cannot
+  see it. Two layout faults at small sizes are gone: a click on a toggle
+  could scroll the page away, and the bar under the frame could push the
+  frame over the panel beside it.
+- Link previews: Open Graph and Twitter Card tags, with a picture taken
+  from the workbench itself.
+- Fixed: the second radial coefficient of a tracked frame was read from
+  the place of the tracking event.
+
 ### Library and tools
 
 - C interface: `asterope_tracker_init` builds a tracker in the caller's

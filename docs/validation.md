@@ -1337,6 +1337,53 @@ square pixels, which the criterion counts as worse, not better. Whatever
 puts those edges off, it is not a missing second radial term; the
 difference at the edge did not change.
 
+## 38. The workbench
+
+What the second version of the workbench added is tested in the browser
+(`web/e2e/app.spec.ts`, five scenarios beside the eleven there were) and by
+the unit tests of `web/` and of `crates/asterope-wasm`.
+
+| What | Test | Result |
+|---|---|---|
+| A streak in a real frame | the meteor-camera frame that ships with the workbench, solved with its 82 degree equidistant lens and given an exposure | at least one object reported, drawn, and written as a tracking data message and an IOD line once a time is entered; no file without a time |
+| An object through the engine | `a_streak_in_the_frame_is_reported_as_an_object` | a 100 pixel streak drawn into a simulated frame comes back with its ends within a pixel, its rate within 2 %, a magnitude, and a message that reads back |
+| The deeper catalog | `the deeper catalog is fetched on request, and its absence is said` | 41 394 stars to V 8.0 after the fetch; with the file missing (HTTP 404) or not a catalog, the 8 870 stars to V 6.5 stay in use and the masthead says so; the frame stays locked through all of it |
+| The suites keep their catalog | the worker's second engine | Monte Carlo trials, stress sweeps and replays run on the built-in catalog whatever the benches were given |
+| An element set | `mission_follows_a_two_line_element_set`, and in the browser | period 91.6 minutes for the set of the test, the limb 108.5 degrees from straight up all the way round, the boresight's declination within the inclination; a set with a changed digit is refused |
+| Several heads | `mission_reports_what_blinds_a_camera_along_an_orbit`, and in the browser | a second head looking down is blinded all the way round and changes no figure of the first; one across the track leaves less time with no head clear |
+| A sweep and the benches beside it | `a sweep fills the summary, goes on beside the mission bench, and says what stopped it` | the summary strip fills from a sweep run alone; the sweep goes on while the Mission bench evaluates; a new frame on the Synthetic bench ends it and the suite names that bench |
+| The picture of a frame | `the frame is saved as a picture with its layers and telemetry` | 1024 by 1068 pixels for a 1024 frame; the strip under it is ground colour with text; figures and Messier objects change the picture |
+| EXIF | `web/src/image/exif.test.ts` | a focal length of 500/10 read as 50 mm in both byte orders; the field from focal length and focal-plane resolution, in centimetres and in inches; the eight orientations turned upright, each against a worked 3 by 2 image |
+
+The module the browser loads:
+
+| | Raw | gzip |
+|---|---|---|
+| Before the world coordinates moved into it (commit `a7b2b8a`) | 746 614 bytes | 399 815 |
+| With world coordinates, SIP and the observation files (`ed9def3`) | 807 920 | 423 840 |
+| With streaks, the catalog swap, element sets and several heads | 874 728 | 450 770 |
+
+The workbench writes its world coordinates with the same code as the
+command line; the writer it had in TypeScript is gone.
+
+Text colours against the grounds they are written on, by
+`npm run contrast`, which reads them from the style sheet (WCAG 2.1 asks
+4.5 to 1 of body text):
+
+| Text | on the ground `#0b0c0c` | on a panel `#101212` | on a raised part `#161919` |
+|---|---|---|---|
+| `--text` | 12.14 | 11.65 | 10.96 |
+| `--text-dim` | 6.95 | 6.67 | 6.27 |
+| `--text-faint` | 5.16 | 4.95 | 4.66 |
+| `--lock` | 11.25 | 10.80 | 10.16 |
+| `--warn` | 8.62 | 8.27 | 7.78 |
+| `--fault` | 5.68 | 5.45 | 5.13 |
+| `--object` | 11.08 | 10.63 | 10.01 |
+
+Before, `--text-faint` stood at 2.65 to 2.94 and `--fault` at 4.06 to
+4.50. The check covers the tokens of the style sheet; text drawn on a
+canvas uses the same colours by hand and is not read by it.
+
 ## Supporting tests
 
 | Property | Test | Result |
@@ -1361,7 +1408,7 @@ difference at the edge did not change.
 | C interface equals the Rust one | `asterope-ffi/tests/api.rs`, `examples/solve.c` | identical quaternion bits; the C example builds with MSVC `/W4` and with `cc -Wall -Wextra`, and prints the same attitudes as `asterope replay` |
 | Command line on real photographs | `asterope solve` on the frames below | same locks, fields and match counts as the browser |
 | FITS writer | `fits::tests::encoded_frame_reads_back_unchanged` | round trip exact |
-| Whole application | `web/e2e/app.spec.ts` (Playwright) | 11 scenarios in each of three browser engines: lock and slew, loss of lock, sequence tracking, bundled frames with and without a field of view, validation suites, recorded video tracked and exported, design prediction against the simulator, what blinds a camera along an orbit, manual, a mirrored image, a phone-width screen |
+| Whole application | `web/e2e/app.spec.ts` (Playwright) | 16 scenarios in each of three browser engines: lock and slew, loss of lock, sequence tracking, bundled frames with and without a field of view, validation suites, recorded video tracked and exported, design prediction against the simulator, what blinds a camera along an orbit, manual, a mirrored image, a phone-width screen, and the five of section 38 |
 | A mirrored frame is refused | `tests/mirrored_image.rs` | 60 of 60 refused; 60 of 60 solved once flipped back |
 | Python interface equals the command line | `crates/asterope-py/tests` | 21 tests; the same attitude from the same onboard files; a streak reported with its ends, a tracking message read back, world coordinates against astropy |
 | The frames that ship with the workbench stay solved | `crates/asterope-cli/tests/bundled_frames.rs` | the photograph and the meteor-camera frame, solved blind: same lens, field within 0.05 degrees, pointing within 0.02 degrees and no larger residual than on record |
@@ -1619,9 +1666,24 @@ take about 4 seconds on the development machine.
   0.15 pixels in the corners, pixel to sky.
 - Miri runs `asterope_tracker_rso` up to a frame that is not solved; the
   measurement of a streak is too slow for it and is tested natively.
-- Streaks are in the core library, the command line, the C and Python
-  interfaces. The workbench does not show them, and several heads do not
-  share them.
+- The workbench measures streaks on the Image bench only, with the camera
+  taken to be at rest; it does not pair them over frames, and the
+  simulator of the Synthetic bench draws no satellite. The one real streak
+  it was tried on is the meteor of the bundled frame, whose true ends are
+  not known.
+- The constellation figures and Messier objects are drawn from positions
+  rounded to 0.001 degrees and are a guide to the eye. The figures are one
+  author's choice of lines among several in use.
+- The Mission bench follows a two-line element set with the near-Earth
+  model only, and several heads share one set of exclusion angles. The
+  heads of the Mission bench are geometry; no bench joins the attitudes
+  of several heads.
+- The picture of a frame and the link preview were looked at in three
+  browser engines on one machine. How a given site crops the preview was
+  not tried.
+- The deeper catalog is fetched from the site itself; the workflow that
+  builds the site checks that the file is in it, and that workflow has not
+  run since.
 - Nothing has run on flight hardware or on any microcontroller. The embedded
   build runs under an emulator (section 20), which shows the arithmetic is
   the same and says nothing about time.
@@ -1631,7 +1693,7 @@ take about 4 seconds on the development machine.
   nothing about a real gyro or a real structure.
 - Several heads (section 29) were joined on simulated frames with exact
   mountings, and with a body rate that is constant between two exposures.
-  No two real cameras were tried, and the heads are not part of the
+  No two real cameras were tried, and joining heads is not part of the
   command line, the C or Python interfaces or the workbench.
 - The trail filter (section 31) was measured for rates across the
   boresight on simulated frames. It is not run by `StarTracker` itself,

@@ -21,6 +21,9 @@ export function soloOverlay(overlay: OverlayOptions, solo: SoloLayer | null): Ov
     catalog: false,
     graticule: false,
     reticle: false,
+    constellations: false,
+    deepSky: false,
+    objects: false,
   };
 }
 

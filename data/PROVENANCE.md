@@ -90,6 +90,23 @@ the catalogued proper motions (linear on the tangent plane). See
 | `meteor-camera-usl00b.png` | Global Meteor Network camera USL00B, 27 April 2023 08:50 UTC: the `AVEPIXEL` plane (mean of 256 video frames) of `FF_USL00B_20230427_085028_627_0566016.fits` from Zenodo record 7904716, <https://doi.org/10.5281/zenodo.7904716>, written as an 8-bit PNG without further processing | Global Meteor Network, CC BY 4.0. |
 | `synthetic-cygnus.fits` | Rendered by the Asterope simulator (RA 305, Dec 40, roll 25, 16 degree field, seed 2026) | Part of this project; same licence as the code. |
 
+## Figures and Messier objects drawn by the workbench
+
+`web/src/data/sky-layers.ts` is written by `node scripts/build-sky-layers.mjs`
+from three sources, and is kept in the repository so that a build needs no
+network. None of them is under a copyleft or share-alike licence.
+
+| What | Source | Credit and licence |
+|---|---|---|
+| Which stars the 88 constellation figures join, 657 lines | Marc van der Sluys, *ConstellationLines*, <https://github.com/MarcvdSluys/ConstellationLines>, doi:10.5281/zenodo.10397192. It names the stars by their numbers in the Bright Star Catalogue. | © 2005-2026 Marc van der Sluys, CC BY 4.0, as stated in the head of the data file. The figures were redrawn into pairs of positions; no line was added or left out. |
+| Where those stars are (J2000) | D. Hoffleit, W. H. Warren Jr., *The Bright Star Catalogue*, 5th revised edition, 1991, as table `bsc5p` of the NASA HEASARC | A scientific catalogue distributed without a licence of its own; only the positions of the 697 stars the figures use were taken. |
+| 109 Messier objects: number, position, magnitude, kind | Table `messier` of the NASA HEASARC, <https://heasarc.gsfc.nasa.gov/W3Browse/all/messier.html>, which leaves M 102 out as spurious | Listed by data.gov as a work of the United States Government. The HEASARC compiled it mainly from *Sky Catalogue 2000.0*; what is taken here is names, positions and magnitudes. |
+
+Looked at and not used, for their licences: the figures of Stellarium (GPL
+and CC BY-SA), KStars (GPL), OpenNGC (CC BY-SA), the SEDS Messier database
+and the `messier.json` of d3-celestial that derives from it (private use
+only), and extracts of SIMBAD (ODbL, share-alike).
+
 ## Onboard files for the reference camera
 
 `hip65.astc` is kept once, in `crates/asterope-catalog/data`, and that crate

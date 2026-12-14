@@ -8,7 +8,9 @@ import init, {
   decodeFits,
   defaultSensor,
   defaultSolver,
+  iodText,
   pointingQuaternion,
+  tdmText,
   wcsText,
   stressSensor,
   stressValues,
@@ -22,6 +24,7 @@ import {
   decodeIndexInfo,
   decodeMission,
   decodeProgress,
+  decodeRso,
   decodeSensor,
   decodeSolve,
   decodeSolver,
@@ -35,7 +38,7 @@ import {
   encodeSensor,
   encodeSolver,
 } from './decode';
-import type { Job, Request, Response } from './protocol';
+import type { Job, Request, Response, StreakOptions } from './protocol';
 import type {
   AttitudeError,
   CameraSpec,
@@ -43,6 +46,8 @@ import type {
   IndexInfo,
   Pointing,
   Quaternion,
+  RsoResult,
+  SolveResult,
   SolverParams,
   StackInfo,
   TrackEvent,
@@ -53,11 +58,22 @@ import type {
 
 declare const self: DedicatedWorkerGlobalScope;
 
-const FIELD_MAG_LIMIT = 6.5;
 const TRIALS_PER_BATCH = 5;
 
 let engine: Engine | null = null;
+/**
+ * A second engine that keeps the built-in catalog, for the validation
+ * suites: their numbers are the ones the command line gives, whatever
+ * catalog the benches were given.
+ */
+let reference: Engine | null = null;
+let epoch = 2000;
 const cancelled = new Set<number>();
+
+/** Terrestrial time less UTC, seconds, since 2017. */
+const TT_LESS_UTC = 69.184;
+/** Julian date of the Unix epoch. */
+const UNIX_EPOCH_JD = 2440587.5;
 
 function post(message: Response, transfer: Transferable[] = []): void {
   self.postMessage(message, transfer);
@@ -70,16 +86,58 @@ function requireEngine(): Engine {
   return engine;
 }
 
+function referenceEngine(): Engine {
+  reference ??= new Engine(epoch);
+  return reference;
+}
+
+/**
+ * Measures the streaks of the frame the engine holds and sorts them with
+ * the attitude just found.
+ */
+function measureStreaks(
+  active: Engine,
+  solver: SolverParams,
+  solve: SolveResult,
+  pixelScaleDeg: number,
+  options: StreakOptions,
+): RsoResult | null {
+  const attitude = solve.attitude;
+  if (!attitude) {
+    return null;
+  }
+  const k = solve.intrinsics;
+  const jdUtc = options.jdUtc;
+  const found = decodeRso(
+    active.rso(
+      encodeSolver(solver),
+      Float64Array.from(attitude.q),
+      Float64Array.of(k.fx, k.fy, k.cx, k.cy, k.k1, k.equidistant ? 1 : 0, k.k2),
+      Float64Array.of(options.exposure, jdUtc === null ? 0 : jdUtc + TT_LESS_UTC / 86400),
+      Float64Array.from(attitude.matches.flatMap((m) => [m.detection, m.mag])),
+    ),
+  );
+  let tdm: string | null = null;
+  let iod: string | null = null;
+  if (jdUtc !== null && found.objects.length > 0) {
+    // One frame gives where each object was at the middle of the exposure, whichever way it went.
+    const rows = Float64Array.from(found.objects.flatMap((o) => [jdUtc, o.middleDeg[0], o.middleDeg[1], o.magnitude ?? NaN]));
+    tdm = tdmText(rows, UNIX_EPOCH_JD + Date.now() / 86_400_000, 'ASTEROPE WORKBENCH', 'OBJECT');
+    iod = iodText(rows, 0, 0.1 * options.exposure, pixelScaleDeg);
+  }
+  return { ...found, exposure: options.exposure, jdUtc, tdm, iod };
+}
+
 function yieldToMessages(): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, 0);
   });
 }
 
-function configure(camera: CameraSpec): { info: IndexInfo; indexMs: number } {
+function configure(camera: CameraSpec, active: Engine = requireEngine()): { info: IndexInfo; indexMs: number } {
   const start = performance.now();
   const info = decodeIndexInfo(
-    requireEngine().configure(
+    active.configure(
       camera.width,
       camera.height,
       camera.fovDeg,
@@ -123,8 +181,9 @@ async function solveCurrentFrame(
   truth: Truth | null,
   search: SearchOptions | TrackOptions | null,
   stack: StackInfo | null = null,
+  streaks: StreakOptions | null = null,
+  active: Engine = requireEngine(),
 ): Promise<FrameResult> {
-  const active = requireEngine();
   const solverBuffer = encodeSolver(solver);
 
   let start = performance.now();
@@ -172,7 +231,7 @@ async function solveCurrentFrame(
   const k = solve.intrinsics;
   const field = overlayQ
     ? decodeField(
-        active.field(Float64Array.from(overlayQ), Float64Array.of(k.fx, k.fy, k.cx, k.cy, k.k1, k.equidistant ? 1 : 0, k.k2), FIELD_MAG_LIMIT),
+        active.field(Float64Array.from(overlayQ), Float64Array.of(k.fx, k.fy, k.cx, k.cy, k.k1, k.equidistant ? 1 : 0, k.k2), active.catalogLimit()),
       )
     : [];
 
@@ -198,6 +257,7 @@ async function solveCurrentFrame(
     solve,
     field,
     wcs,
+    rso: streaks ? measureStreaks(active, solver, solve, info.pixelScaleArcsec / 3600, streaks) : null,
     truth: decodeTruth(active.truth()),
     truthPointing: truth?.pointing ?? null,
     truthQ,
@@ -209,8 +269,11 @@ async function solveCurrentFrame(
   };
 }
 
+/** The suites and the replay of their trials run on the built-in catalog. */
+const REFERENCE_JOBS: ReadonlySet<Job['kind']> = new Set(['trial', 'monteCarlo', 'stress']);
+
 async function run(id: number, job: Job): Promise<void> {
-  const active = requireEngine();
+  const active = REFERENCE_JOBS.has(job.kind) ? referenceEngine() : requireEngine();
   switch (job.kind) {
     case 'synthetic': {
       const { info, indexMs } = configure(job.camera);
@@ -242,12 +305,12 @@ async function run(id: number, job: Job): Promise<void> {
       return;
     }
     case 'trial': {
-      const { info, indexMs } = configure(job.camera);
+      const { info, indexMs } = configure(job.camera, active);
       const start = performance.now();
       const setup = active.renderTrial(job.masterSeed, job.trial, encodeSensor(job.sensor), job.disturbances);
       const renderMs = performance.now() - start;
       const pointing = { raDeg: setup[0] ?? 0, decDeg: setup[1] ?? 0, rollDeg: setup[2] ?? 0 };
-      const frame = await solveCurrentFrame(job.camera, job.solver, info, renderMs, indexMs, { pointing }, null);
+      const frame = await solveCurrentFrame(job.camera, job.solver, info, renderMs, indexMs, { pointing }, null, null, null, active);
       post({ type: 'replay', id, replay: { frame, sensor: decodeSensor(setup, 3) } }, [frame.pixels.buffer]);
       return;
     }
@@ -256,10 +319,17 @@ async function run(id: number, job: Job): Promise<void> {
       if (job.pixels) {
         active.loadFrame(job.pixels);
       }
-      const frame = await solveCurrentFrame(job.camera, job.solver, info, 0, indexMs, null, {
-        id,
-        unknownFov: job.unknownFov,
-      });
+      const frame = await solveCurrentFrame(
+        job.camera,
+        job.solver,
+        info,
+        0,
+        indexMs,
+        null,
+        { id, unknownFov: job.unknownFov },
+        null,
+        job.streaks ?? null,
+      );
       post({ type: 'frame', id, frame }, [frame.pixels.buffer]);
       return;
     }
@@ -287,7 +357,7 @@ async function run(id: number, job: Job): Promise<void> {
       return;
     }
     case 'monteCarlo': {
-      configure(job.camera);
+      configure(job.camera, active);
       const sensor = encodeSensor(job.sensor);
       const solver = encodeSolver(job.solver);
       const end = job.firstTrial + job.trials;
@@ -305,7 +375,7 @@ async function run(id: number, job: Job): Promise<void> {
       return;
     }
     case 'stress': {
-      configure(job.camera);
+      configure(job.camera, active);
       const base = encodeSensor(job.sensor);
       const solver = encodeSolver(job.solver);
       const values = stressValues(job.parameter);
@@ -379,7 +449,15 @@ async function run(id: number, job: Job): Promise<void> {
       return;
     }
     case 'mission': {
-      post({ type: 'mission', id, report: decodeMission(active.mission(encodeMission(job.spec))) });
+      const spec = encodeMission(job.spec);
+      const buffer = job.spec.tle ? active.missionTle(job.spec.tle[0], job.spec.tle[1], spec) : active.mission(spec);
+      post({ type: 'mission', id, report: decodeMission(buffer) });
+      return;
+    }
+    case 'catalog': {
+      // An empty array stands for the built-in catalog.
+      active.setCatalog(job.bytes ? new Uint8Array(job.bytes) : new Uint8Array(0));
+      post({ type: 'catalog', id, size: active.catalogSize(), limit: active.catalogLimit() });
       return;
     }
     case 'wahba': {
@@ -408,11 +486,13 @@ self.onmessage = (event: MessageEvent<Request>) => {
       queue = queue.then(async () => {
         try {
           await init();
+          epoch = request.epochYear;
           engine = new Engine(request.epochYear);
           post({
             type: 'ready',
             defaults: {
               catalogSize: engine.catalogSize(),
+              catalogLimit: engine.catalogLimit(),
               sensor: decodeSensor(defaultSensor()),
               solver: decodeSolver(defaultSolver()),
             },

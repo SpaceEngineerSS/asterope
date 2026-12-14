@@ -21,7 +21,7 @@ const EVENT_COLOR: Record<TrackEvent, string> = {
   acquired: '#c8cdc7',
   tracked: '#7bd88f',
   coasting: '#e0a030',
-  lost: '#c8553d',
+  lost: '#dc674e',
 };
 
 const EVENT_LABEL: Record<TrackEvent, string> = {
@@ -112,7 +112,7 @@ function draw(
 
   const axisTop = STATE_ROW + TRACES.length * ROW;
   context.strokeStyle = '#3a403e';
-  context.fillStyle = '#7f8884';
+  context.fillStyle = '#939c98';
   context.font = '10px "IBM Plex Mono", ui-monospace, monospace';
   context.textBaseline = 'top';
   context.beginPath();

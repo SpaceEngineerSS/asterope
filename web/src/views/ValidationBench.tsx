@@ -20,7 +20,7 @@ import {
   setLisOptions,
   setStressOptions,
 } from '../state/store';
-import type { AppState } from '../state/store';
+import type { AppState, Tab } from '../state/store';
 
 const CENTROID_LIMIT_PX = 0.05;
 const ENFORCED_SNR = 60;
@@ -31,6 +31,29 @@ const TRIAL_OPTIONS = [100, 1000, 4000, 10000].map((value) => ({ value, label: i
 const STRESS_TRIAL_OPTIONS = [50, 100, 300, 1000].map((value) => ({ value, label: integer(value) }));
 
 type Verdict = 'pass' | 'fail' | 'info' | 'pending';
+
+const BENCH_NAME: Record<Tab, string> = {
+  synthetic: 'Synthetic',
+  image: 'Image',
+  video: 'Video',
+  design: 'Design',
+  mission: 'Mission',
+  validation: 'Validation',
+  manual: 'Manual',
+};
+
+/** Says that a run ended early because another bench needed the engine. */
+function Interrupted({ by, done, of, unit }: { by: Tab | null; done: number; of: number; unit: string }) {
+  if (by === null) {
+    return null;
+  }
+  return (
+    <p className="notice" role="status">
+      Stopped at {integer(done)} of {integer(of)} {unit}: the {BENCH_NAME[by]} bench took the engine. The figures below
+      are of what ran. Run it again to finish.
+    </p>
+  );
+}
 
 function VerdictCell({ verdict }: { verdict: Verdict }) {
   const text = { pass: 'PASS', fail: 'FAIL', info: 'REPORTED', pending: '—' }[verdict];
@@ -275,6 +298,7 @@ function LisSuite({ state }: { state: AppState }) {
         </div>
       </header>
       {lis.error ? <p className="fault">{lis.error}</p> : null}
+      {lis.running ? null : <Interrupted by={lis.interruptedBy} done={summary.trials} of={lis.trials} unit="trials" />}
       <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={lis.trials} aria-valuenow={summary.trials}>
         <span style={{ width: `${(100 * summary.trials) / Math.max(lis.trials, 1)}%` }} />
       </div>
@@ -437,7 +461,7 @@ function StressChart({ steps, total }: { steps: readonly StressStep[]; total: nu
       context.moveTo(left, py);
       context.lineTo(right, py);
       context.stroke();
-      context.fillStyle = '#565e5b';
+      context.fillStyle = '#7c8581';
       // The 98 % target sits two pixels under 100 %; label it inside the plot.
       if (level === 0.98) {
         context.textAlign = 'left';
@@ -469,9 +493,9 @@ function StressChart({ steps, total }: { steps: readonly StressStep[]; total: nu
       context.moveTo(px, y(lo));
       context.lineTo(px, y(hi));
       context.stroke();
-      context.fillStyle = step.falsePositive > 0 ? '#c8553d' : '#7bd88f';
+      context.fillStyle = step.falsePositive > 0 ? '#dc674e' : '#7bd88f';
       context.fillRect(px - 3, Math.round(y(step.success / Math.max(step.trials, 1))) - 2.5, 6, 6);
-      context.fillStyle = '#7f8884';
+      context.fillStyle = '#939c98';
       context.fillText(formatValue(step.value), px, bottom + 12);
     });
   }, [steps, total]);
@@ -514,6 +538,17 @@ function StressSuite({ state }: { state: AppState }) {
         </div>
       </header>
       {stress.error ? <p className="fault">{stress.error}</p> : null}
+      {stress.running ? null : <Interrupted by={stress.interruptedBy} done={stress.steps.length} of={stress.total} unit="steps" />}
+      <div
+        className="progress"
+        role="progressbar"
+        aria-label="Stress sweep progress"
+        aria-valuemin={0}
+        aria-valuemax={stress.total}
+        aria-valuenow={stress.steps.length}
+      >
+        <span style={{ width: `${(100 * stress.steps.length) / Math.max(stress.total, 1)}%` }} />
+      </div>
       <StressChart steps={stress.steps} total={stress.total} />
       <p className="progress__text">
         {parameter.label} ({parameter.unit}) &middot; {stress.steps.length} / {stress.total} steps
@@ -557,9 +592,59 @@ function StressSuite({ state }: { state: AppState }) {
   );
 }
 
+function Kpi({ label, value, detail }: { label: string; value: string; detail: string }) {
+  return (
+    <div className="strip__cell">
+      <span className="strip__label">{label}</span>
+      <span className="strip__value">{value}</span>
+      <span className="strip__detail">{detail}</span>
+    </div>
+  );
+}
+
+/** One line over the suites: what each has shown so far, whichever of them ran. */
+function Summary({ state }: { state: AppState }) {
+  const { centroid, wahba, lis, stress } = state.validation;
+  const dash = fixed(NaN, 0);
+  const judged = centroid.rows.filter((row) => centroidVerdict(row) !== 'info');
+  const worstCentroid = judged.reduce((worst, row) => Math.max(worst, row.meanError), 0);
+  const summary = useMemo(() => summarize(lis.outcomes), [lis.outcomes]);
+  const lastGood = [...stress.steps].reverse().find((s) => s.success / Math.max(s.trials, 1) > SUCCESS_TARGET);
+  const firstBad = stress.steps.find((s) => s.success / Math.max(s.trials, 1) <= SUCCESS_TARGET);
+  const falseSteps = stress.steps.reduce((sum, step) => sum + step.falsePositive, 0);
+  const parameter = STRESS_PARAMETERS[stress.parameter] ?? STRESS_PARAMETERS[0];
+  const worstWahba = wahba.result ? Math.max(wahba.result.worstQuestRad, wahba.result.worstQMethodRad) : NaN;
+  return (
+    <div className="strip strip--summary" aria-label="Summary of the suites">
+      <Kpi label="Centroid" value={judged.length > 0 ? `${fixed(worstCentroid, 4)} px` : dash}
+        detail={judged.length > 0 ? `worst mean error, ${judged.length} conditions` : 'not run'} />
+      <Kpi label="Solvers" value={wahba.result ? `${scientific(worstWahba, 1)} rad` : dash}
+        detail={wahba.result ? `from SVD, ${integer(wahba.result.cases)} fields` : 'not run'} />
+      <Kpi label="Lock" value={summary.trials > 0 ? percent(summary.success / summary.trials) : dash}
+        detail={summary.trials > 0 ? `${integer(summary.trials)} of ${integer(lis.trials)} trials` : 'not run'} />
+      <Kpi label="False locks" value={summary.trials > 0 ? integer(summary.falsePositive) : dash}
+        detail={summary.trials > 0 ? `bound ${percent(clopperPearson(summary.falsePositive, summary.trials)[1], 3)}` : 'not run'} />
+      <Kpi label="Cross median" value={summary.cross.length > 0 ? `${fixed(percentile(summary.cross, 0.5), 2)}″` : dash}
+        detail={summary.cross.length > 0 ? 'across the boresight' : 'not run'} />
+      <Kpi label={`Sweep: ${parameter.label}`}
+        value={stress.steps.length > 0 ? (lastGood ? `${formatValue(lastGood.value)} ${parameter.unit}` : 'none') : dash}
+        detail={
+          stress.steps.length === 0
+            ? 'not run'
+            : firstBad
+              ? `locks above ${percent(SUCCESS_TARGET, 0)} up to here, not at ${formatValue(firstBad.value)}`
+              : `above ${percent(SUCCESS_TARGET, 0)} at all ${stress.steps.length} steps`
+        } />
+      <Kpi label="Sweep false locks" value={stress.steps.length > 0 ? integer(falseSteps) : dash}
+        detail={stress.steps.length > 0 ? `${stress.steps.length} of ${stress.total} steps` : 'not run'} />
+    </div>
+  );
+}
+
 export function ValidationBench({ state }: { state: AppState }) {
   return (
     <div className="validation">
+      <Summary state={state} />
       <CentroidSuite state={state} />
       <WahbaSuite state={state} />
       <LisSuite state={state} />
