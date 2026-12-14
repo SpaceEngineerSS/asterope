@@ -31,6 +31,7 @@ const sources = [
   'docs/python.md',
   'data/PROVENANCE.md',
   'crates/asterope-cli/README.md',
+  'hardware/open-tracker-kit/optical-budget.md',
   'web/src/views/Manual.tsx',
 ];
 

@@ -282,6 +282,8 @@ data/hip80.astc        41 394 Hipparcos stars to V 8 (data/PROVENANCE.md)
 data/flight-14deg.*   onboard index and catalog for the reference camera
 data/parity*          digests every build has to reproduce
 web/                  the workbench, unit and end-to-end tests
+hardware/open-tracker-kit  parts lists, optical budget, a parametric baffle and
+                      a daemon draft for a camera nobody has built yet
 docs/                 integration guide, Python guide, conventions,
                       algorithms, file formats, validation, error budget
 ```
@@ -309,7 +311,10 @@ entry point and expect error values, never a panic.
 
 Star data: ESA, 1997, *The Hipparcos and Tycho Catalogues*, ESA SP-1200;
 for the locally built deep catalog, Høg et al., 2000, *The Tycho-2 Catalogue*.
-Example photograph: Akira Fujii, via ESA/Hubble (CC BY 4.0); see
+Constellation figures in the workbench: Marc van der Sluys,
+*ConstellationLines*, doi:10.5281/zenodo.10397192 (CC BY 4.0), redrawn as
+pairs of positions from the Bright Star Catalogue; Messier objects: NASA
+HEASARC. Example photograph: Akira Fujii, via ESA/Hubble (CC BY 4.0); see
 `data/PROVENANCE.md`.
 
 Code: MIT or Apache-2.0, at your option.

@@ -1636,6 +1636,13 @@ take about 4 seconds on the development machine.
   assumed sensors only, with 1 000 attitudes at 2 degrees. It is not part
   of `asterope validate` or of the report that command writes, and the
   workbench does not use it.
+- Nothing under `hardware/open-tracker-kit` was bought, printed or
+  assembled. Its optical budget is the output of `asterope design` for
+  assumed sensors and lenses, its prices were read off shop pages on one
+  day, and its baffle was compiled by OpenSCAD for three sets of parameters
+  and ray-traced in section by a script that uses the same rule as the CAD
+  file. No stray light was measured and the daemon it describes is not
+  written.
 - The RISC-V build links, with and without an allocator, and has never been
   executed: no RISC-V emulator was installed where the checks ran.
 - The real frames under "Real cameras" are not in the repository.

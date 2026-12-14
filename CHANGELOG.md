@@ -115,6 +115,20 @@ emulated Cortex-M7.
 - Fixed: the second radial coefficient of a tracked frame was read from
   the place of the tracking event.
 
+### Hardware notes
+
+- `hardware/open-tracker-kit`: documents and one CAD file for a camera
+  nobody has built, each page marked as not verified on hardware. Two parts
+  lists with prices seen on 2026-12-15 (about 90 and about 220 dollars at
+  their lowest, not the 80 first hoped for), the prediction of
+  `asterope design` for an IMX296 and an OV9281 behind 16 and 25 mm lenses
+  with the commands that give it, a draft of a capture-and-solve daemon
+  with a packet layout, and `baffle.scad`: a sun baffle from the field of
+  view, the lens aperture and an exclusion angle, its vanes placed from the
+  ray of light under one vane and the line of sight over the next.
+  OpenSCAD compiled it for three sets of parameters and a ray check of its
+  section found no path to the lens in one bounce; nothing was printed.
+
 ### Library and tools
 
 - C interface: `asterope_tracker_init` builds a tracker in the caller's

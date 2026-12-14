@@ -147,6 +147,13 @@ export function Manual() {
             control beside the star count fetches those to magnitude 8, a megabyte, for narrower fields. The
             validation suites keep to the built-in catalog, so their numbers stay those of the command line.
           </dd>
+          <dt>Whose data is drawn</dt>
+          <dd>
+            Stars: ESA, The Hipparcos and Tycho Catalogues. Constellation figures: Marc van der Sluys,{' '}
+            <a href="https://github.com/MarcvdSluys/ConstellationLines">ConstellationLines</a>, doi:10.5281/zenodo.10397192,
+            under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, redrawn here as pairs of
+            positions from the Bright Star Catalogue with no line added or left out. Messier objects: NASA HEASARC.
+          </dd>
         </dl>
       </section>
 
