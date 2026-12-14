@@ -230,8 +230,8 @@ shipped index and catalog in read-only data:
 
 | Target | Code | Read-only data | Flash |
 |---|---|---|---|
-| `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `opt-level = "s"` | 67 kB | 703 kB | 772 kB |
-| `riscv32imac-unknown-none-elf` (software floating point) | 107 kB | 710 kB | 818 kB |
+| `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `opt-level = "s"` | 71 kB | 704 kB | 776 kB |
+| `riscv32imac-unknown-none-elf` (software floating point) | 113 kB | 711 kB | 825 kB |
 
 These are link results. The same code runs on an emulated Cortex-M7
 (section 20), which gives an instruction count. No timing exists for a
@@ -426,8 +426,8 @@ to stay under that, which is what holds the middle column back: with 12
 million pairs allowed a 2 degree field locks 299 times in 300. The price is
 an index of about 140 MB. Time per frame stays within 20 % of the Hipparcos
 case throughout. An index of that size suits a ground computer, not a
-flight processor; the pair index grows with the square of the star density,
-and a pattern hash would be the way to go lower, which this does not have.
+flight processor; the pair index grows with the square of the star density.
+The table of four-star patterns of section 28 is the way to go lower.
 As in suite 13, the sensor is assumed.
 
 ## 15. Lens and detector flaws
@@ -633,8 +633,8 @@ same frame:
 
 | Frame | Event | Same bits as the build machine | Instructions | Heap in use, peak | Stack in use, peak |
 |---|---|---|---|---|---|
-| 0 | acquired | yes | 43.2 million | 925 kB | 10.0 kB |
-| 1 | tracked | yes | 43.1 million | 898 kB | 10.0 kB |
+| 0 | acquired | yes | 43.6 million | 925 kB | 11.0 kB |
+| 1 | tracked | yes | 43.5 million | 898 kB | 11.0 kB |
 
 So the result on a 32-bit Arm core with hardware doubles is the same, bit
 for bit, as on the desktop, as it is in WebAssembly. A tracked frame costs
@@ -649,12 +649,18 @@ reads the catalog and the index where they lie:
 
 | Frame | Event | Same bits as the build machine | Instructions | Heap | Stack in use, peak |
 |---|---|---|---|---|---|
-| 0 | acquired | yes | 40.0 million | none | 8.4 kB |
-| 1 | tracked | yes | 39.9 million | none | 8.4 kB |
+| 0 | acquired | yes | 40.0 million | none | 8.9 kB |
+| 1 | tracked | yes | 39.9 million | none | 8.9 kB |
 
 The tracker and all its working memory take 1 366 kB of the buffer. Looking
 over the 700 kB of tables for changed bits (section 26) takes 6.0 million
 instructions.
+
+The image on the heap then solves both frames once more, each by a search
+through a table of four-star patterns for the same catalog (221 kB, built
+on the build machine, section 28), in lent memory. A frame takes 42.7
+million instructions, and the digest of the two attitudes is the recorded
+one (`data/parity/pattern.txt`), the same as natively and in WebAssembly.
 
 In 0.1.0 a frame took 112.9 million instructions. `node run.mjs --stages`
 counts the parts of a frame. "Before" is this version with its working
@@ -920,11 +926,76 @@ clean frame's: a replaced pixel under a star moves its centroid. The
 pattern here was made to spoil the frames; a real detector's dark frame and
 bad-pixel map have to be measured, and none was.
 
+## 28. Four-star patterns for narrow fields
+
+The pair index of sections 13 and 14 grows with the square of the star
+density: 22 MB at 4 degrees, 146 MB at 2. The pattern table
+(`docs/algorithms.md`, `docs/pattern-format.md`) holds chosen groups of four
+stars instead. `tests/pattern_index.rs` builds it with its default settings
+and solves random attitudes on the sensors of sections 13 and 14, 1024 x
+1024 pixels, the catalog read whole:
+
+| Catalog, field | Attitudes | Locks, 95 % interval | False locks | Table | Identification, median / 95 % of frames |
+|---|---|---|---|---|---|
+| Hipparcos to V 8, 4° | 10 000 | 99.20 %, 99.01 to 99.37 | 0 | 2.61 MB: 25 696 stars, 206 397 patterns | 0.35 ms / 1.3 ms |
+| Hipparcos and Tycho-2 to V 9.5, 2° | 1 000 | 98.90 %, 98.04 to 99.45 | 0 | 14.95 MB: 104 029 stars, 830 061 patterns | 1.6 ms / 3.8 ms |
+
+The times are for the identification alone, on a desktop processor, one
+thread, with the machine otherwise idle. The slowest frame of the 10 000
+took 76 ms and the slowest of the 1 000 took 9 ms. What made them slow
+was not looked into.
+
+The table has two settings that trade size for locks: how many of its
+brightest stars each circle gives, and how far apart the circles are, as a
+fraction of the field. At 4 degrees, 10 000 attitudes each, and on the same
+frames the pair index:
+
+| Stars from a circle, spacing | Locks | False locks | Size |
+|---|---|---|---|
+| 4, 0.16 | 97.84 % | 0 | 1.03 MB |
+| 4, 0.12 | 98.58 % | 0 | 1.27 MB |
+| 5, 0.25 | 98.85 % | 0 | 2.13 MB |
+| 5, 0.21, the default | 99.20 % | 0 | 2.61 MB |
+| 5, 0.18 | 99.32 % | 0 | 3.07 MB |
+| 6, 0.35 | 98.91 % | 0 | 3.36 MB |
+| 6, 0.25 | 99.32 % | 0 | 5.33 MB |
+| the pair index | 99.58 % | 0 | 22.15 MB |
+
+So the table locks on 0.4 % fewer frames than the pair index at an eighth
+of its size, and going from 3 MB to 5 MB buys nothing. The pair index
+does not lock on 0.42 % of these frames either.
+
+With Tycho-2 at 2 degrees, 1 000 attitudes each: 98.4 % at 6.9 MB (4 stars,
+0.12), 98.6 % at 12.1 MB (5, 0.25), 98.9 % at 15.0 MB (the default), and
+99.7 % of 300 at 31.5 MB (6, 0.25). The pair index needs 146 MB for 99.7 %
+of 300 (section 14). The interval at the default setting reaches from
+98.0 to 99.5 %: 1 000 attitudes do not say whether it is above or below
+99 %.
+
+`tests/pattern_table.rs` treats the table as a stored file, with the one
+for the 14 degree flight catalog (221 kB):
+
+| Property | Result |
+|---|---|
+| Every bit of the header and 20 000 bits anywhere, each flipped alone | 20 768 of 20 768 refused on opening |
+| A bit changed after opening, 2 000 times | 2 000 found by the scrub, whole and in steps |
+| 100 000 damaged, cut or random files | none accepted, no panic; those opened without the check of the records were searched without a panic |
+| A table with another catalog | refused by the tracker, in place and decoded, and by the search |
+| Two frames in lent memory, tables read in place | no allocation, and the bits of the tracker on the heap |
+| The same catalog and camera twice | the same table, byte for byte |
+
+The frames are simulated and the sensors assumed, as in sections 13 and
+14. The table has not been tried on a real narrow-field frame. The
+workbench, the unknown-field search and the calibration still build pair
+indexes; the table is used when a tracker or the command line is given
+one.
+
 ## Supporting tests
 
 | Property | Test | Result |
 |---|---|---|
 | Native and WebAssembly agree bit for bit | `parity_digest_matches_the_recorded_value`, `web/src/engine/parity.test.ts` | digest `19664654c34f4e16` on both |
+| The pattern table gives the same bits everywhere | `tests/pattern_table.rs`, `pattern_digest_matches_the_recorded_value`, `web/src/engine/parity.test.ts`, `examples/emulated` | digest `58a79687e50eb0ec` natively, in WebAssembly and on the emulated Cortex-M7 |
 | No panic on hostile input | `tests/robustness.rs`, `fits::tests::survives_corrupted_and_random_files` | 100 000 corrupted catalogs, 100 000 corrupted FITS files, 4 000 arbitrary frames, 3 000 arbitrary sensors, 20 000 degenerate Wahba problems, garbage detections |
 | k-vector range equals a brute-force scan | `index::tests::k_vector_range_matches_brute_force` | 10 000 random ranges identical |
 | Distortion round trip | `camera::tests::distortion_round_trip_is_sub_nanopixel` | < 1e-9 px |
@@ -1162,6 +1233,10 @@ take about 4 seconds on the development machine.
   with the distribution's `arm-none-eabi-gcc` and audits the dependencies;
   those jobs have not run yet, and their first results are not in this
   document.
+- The pattern table of section 28 was measured on simulated frames of
+  assumed sensors only, with 1 000 attitudes at 2 degrees. It is not part
+  of `asterope validate` or of the report that command writes, and the
+  workbench does not use it.
 - The RISC-V build links, with and without an allocator, and has never been
   executed: no RISC-V emulator was installed where the checks ran.
 - The real frames under "Real cameras" were solved by hand for 0.1.0 and

@@ -1,7 +1,10 @@
-//! Angular-separation pair index with k-vector range search
-//! (Mortari & Neta, "k-vector range searching techniques").
+//! Star indexes for the lost-in-space search: the angular-separation pair
+//! index with k-vector range search (Mortari & Neta, "k-vector range
+//! searching techniques"), and the four-star pattern table for narrow
+//! fields (`pattern`).
 
 pub mod blob;
+pub mod pattern;
 
 #[cfg(feature = "alloc")]
 use alloc::vec;
@@ -20,6 +23,7 @@ use crate::math::{ceil, cos, sin};
 
 use blob::{Check, Layout};
 pub use blob::{IndexView, PairRange};
+pub use pattern::{PatternConfig, PatternIndex, PatternView};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IndexStar {
@@ -99,6 +103,111 @@ impl Bytes<'_> {
             Bytes::Lent(bytes) => bytes,
             #[cfg(feature = "alloc")]
             Bytes::Held(bytes) => bytes,
+        }
+    }
+}
+
+/// Either kind of index, told apart by the first bytes of its file.
+#[derive(Clone, Debug)]
+pub enum Index<'a> {
+    Pairs(PairIndex<'a>),
+    Patterns(PatternIndex<'a>),
+}
+
+impl<'a> Index<'a> {
+    /// Reads an `.asti` or `.astp` file in place, checking every record.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Index<'a>, AsteropeError> {
+        if bytes.starts_with(&pattern::MAGIC) {
+            PatternIndex::from_bytes(bytes).map(Index::Patterns)
+        } else {
+            PairIndex::from_bytes(bytes).map(Index::Pairs)
+        }
+    }
+
+    /// Like [`Index::from_bytes`], and refuses a pair index whose header
+    /// carries no check of its own. A pattern table always carries one.
+    pub fn from_bytes_strict(bytes: &'a [u8]) -> Result<Index<'a>, AsteropeError> {
+        if bytes.starts_with(&pattern::MAGIC) {
+            PatternIndex::from_bytes(bytes).map(Index::Patterns)
+        } else {
+            PairIndex::from_bytes_strict(bytes).map(Index::Pairs)
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Index::Pairs(index) => index.as_bytes(),
+            Index::Patterns(index) => index.as_bytes(),
+        }
+    }
+
+    pub fn star_count(&self) -> usize {
+        match self {
+            Index::Pairs(index) => index.star_count(),
+            Index::Patterns(index) => index.star_count(),
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn into_owned(self) -> Index<'static> {
+        match self {
+            Index::Pairs(index) => Index::Pairs(index.into_owned()),
+            Index::Patterns(index) => Index::Patterns(index.into_owned()),
+        }
+    }
+
+    /// Reads every record again; `Err` when a bit has changed.
+    pub fn scrub(&self) -> Result<(), AsteropeError> {
+        match self {
+            Index::Pairs(index) => index.scrub(),
+            Index::Patterns(index) => index.scrub(),
+        }
+    }
+
+    pub fn scrub_step(&self, state: &mut Scrub, budget: usize) -> ScrubStatus {
+        match self {
+            Index::Pairs(index) => index.scrub_step(state, budget),
+            Index::Patterns(index) => index.scrub_step(state, budget),
+        }
+    }
+}
+
+impl<'a> From<PairIndex<'a>> for Index<'a> {
+    fn from(index: PairIndex<'a>) -> Index<'a> {
+        Index::Pairs(index)
+    }
+}
+
+impl<'a> From<PatternIndex<'a>> for Index<'a> {
+    fn from(index: PatternIndex<'a>) -> Index<'a> {
+        Index::Patterns(index)
+    }
+}
+
+/// A borrowed index of either kind: what the solver is handed.
+#[derive(Clone, Copy, Debug)]
+pub enum IndexRef<'s> {
+    Pairs(&'s PairIndex<'s>),
+    Patterns(&'s PatternIndex<'s>),
+}
+
+impl<'s, 'a: 's> From<&'s PairIndex<'a>> for IndexRef<'s> {
+    fn from(index: &'s PairIndex<'a>) -> IndexRef<'s> {
+        IndexRef::Pairs(index)
+    }
+}
+
+impl<'s, 'a: 's> From<&'s PatternIndex<'a>> for IndexRef<'s> {
+    fn from(index: &'s PatternIndex<'a>) -> IndexRef<'s> {
+        IndexRef::Patterns(index)
+    }
+}
+
+impl<'s, 'a: 's> From<&'s Index<'a>> for IndexRef<'s> {
+    fn from(index: &'s Index<'a>) -> IndexRef<'s> {
+        match index {
+            Index::Pairs(index) => IndexRef::Pairs(index),
+            Index::Patterns(index) => IndexRef::Patterns(index),
         }
     }
 }

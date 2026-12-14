@@ -7,6 +7,10 @@ flight software searches the stored bytes in place: `PairIndex::from_bytes`
 checks the header and the checksum and keeps a reference to the slice. No
 part of the index is copied to the heap.
 
+Narrow fields, where the pair index grows large, can use the pattern table
+instead. It is a separate file type, described in
+[pattern-format.md](pattern-format.md).
+
 All values are little-endian. Records are decoded field by field, so the
 bytes need no particular alignment and the same file works on any target.
 

@@ -16,7 +16,7 @@ usage: asterope <command> [arguments]
       --fov DEG                 horizontal field of view; searched 6-100 deg when omitted
       --hint DEG                where an unknown field of view is searched first (20)
       --scale-span F            focal-length search half-width (0.1 photographs, 0 sensor frames)
-      --index FILE --catalog FILE   use an onboard index, as flight software does
+      --index FILE --catalog FILE   use an onboard index (.asti or .astp), as flight software does
       --catalog FILE            another catalog, such as data/hip80.astc for narrow fields;
                                 builtin:hip65 names the one built in, which is the default
       --preset sensor|photo     detection settings; chosen from the file type by default
@@ -48,6 +48,10 @@ usage: asterope <command> [arguments]
       --max-angle DEG           largest indexed separation (frame diagonal)
       --blend-px PX             close pairs excluded from patterns (4)
       --catalog-out FILE --catalog-margin MAG   also write the cut catalog (0.5)
+      --patterns                a table of four-star patterns (.astp) instead, for fields
+                                of a few degrees; it works only with the catalog it was
+                                built from
+      --stars-per-circle N      brightest stars of each part of the sky it holds (5)
 
   catalog --builtin hip65 --out FILE   write the built-in catalog to a file
 

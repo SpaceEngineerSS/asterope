@@ -31,7 +31,7 @@ use crate::catalog::{CatalogStore, CatalogView, Scrub, ScrubStatus, Stars};
 use crate::detect::{detect_in, Frame};
 use crate::error::AsteropeError;
 use crate::filter::{AttitudeFilter, GyroNoise, Innovation};
-use crate::index::PairIndex;
+use crate::index::Index;
 use crate::lis::Fit;
 #[cfg(feature = "alloc")]
 use crate::lis::Solution;
@@ -169,7 +169,7 @@ pub struct TableScrub {
     index_done: bool,
 }
 
-/// Camera, catalog, pair index, settings and tracking state.
+/// Camera, catalog, index, settings and tracking state.
 ///
 /// The index is borrowed, so it can stay in read-only storage. The catalog
 /// is decoded into memory once, or with [`StarTracker::in_place`] read
@@ -177,7 +177,7 @@ pub struct TableScrub {
 pub struct StarTracker<'a> {
     camera: Camera,
     catalog: CatalogStore<'a>,
-    index: PairIndex<'a>,
+    index: Index<'a>,
     solver: SolverConfig,
     track: TrackConfig,
     tracker: Tracker,
@@ -196,10 +196,10 @@ impl<'a> StarTracker<'a> {
     pub fn new(
         camera: Camera,
         catalog: Catalog,
-        index: PairIndex<'a>,
+        index: impl Into<Index<'a>>,
     ) -> Result<StarTracker<'a>, AsteropeError> {
         let seal = catalog.seal();
-        let mut tracker = StarTracker::bound(camera, CatalogStore::Decoded(catalog), index)?;
+        let mut tracker = StarTracker::bound(camera, CatalogStore::Decoded(catalog), index.into())?;
         tracker.seal = seal;
         Ok(tracker)
     }
@@ -207,11 +207,14 @@ impl<'a> StarTracker<'a> {
     fn bound(
         camera: Camera,
         catalog: CatalogStore<'a>,
-        index: PairIndex<'a>,
+        index: Index<'a>,
     ) -> Result<StarTracker<'a>, AsteropeError> {
-        let bound = index
-            .stars()
-            .all(|star| catalog.hip(star.catalog_index as usize) == Some(star.hip));
+        let bound = match &index {
+            Index::Pairs(pairs) => pairs
+                .stars()
+                .all(|star| catalog.hip(star.catalog_index as usize) == Some(star.hip)),
+            Index::Patterns(patterns) => patterns.catalog_crc() == catalog.records_crc(),
+        };
         if !bound || index.star_count() == 0 {
             return Err(AsteropeError::IndexCatalogMismatch);
         }
@@ -229,7 +232,7 @@ impl<'a> StarTracker<'a> {
         })
     }
 
-    /// Builds a tracker from a `.astc` catalog and a `.asti` index. The index
+    /// Builds a tracker from a `.astc` catalog and a `.asti` or `.astp` index. The index
     /// bytes are verified against their checksum and then used in place.
     #[cfg(feature = "alloc")]
     pub fn from_bytes(
@@ -237,15 +240,11 @@ impl<'a> StarTracker<'a> {
         catalog: &[u8],
         index: &'a [u8],
     ) -> Result<StarTracker<'a>, AsteropeError> {
-        StarTracker::new(
-            camera,
-            Catalog::parse(catalog)?,
-            PairIndex::from_bytes(index)?,
-        )
+        StarTracker::new(camera, Catalog::parse(catalog)?, Index::from_bytes(index)?)
     }
 
     /// Builds a tracker that reads both the `.astc` catalog and the `.asti`
-    /// index where they are. Both are verified against their checksums,
+    /// or `.astp` index where they are. Both are verified against their checksums,
     /// and files whose headers carry no check of their own are refused.
     /// Nothing is allocated, here or later: frames are solved with
     /// [`StarTracker::update_in`] in memory the caller lends, and the
@@ -258,7 +257,7 @@ impl<'a> StarTracker<'a> {
         let mut tracker = StarTracker::bound(
             camera,
             CatalogStore::InPlace(CatalogView::parse_strict(catalog)?),
-            PairIndex::from_bytes_strict(index)?,
+            Index::from_bytes_strict(index)?,
         )?;
         tracker.solver = SolverConfig::flight(&camera);
         Ok(tracker)
@@ -289,7 +288,7 @@ impl<'a> StarTracker<'a> {
         &self.catalog
     }
 
-    pub fn index(&self) -> &PairIndex<'a> {
+    pub fn index(&self) -> &Index<'a> {
         &self.index
     }
 
@@ -311,12 +310,20 @@ impl<'a> StarTracker<'a> {
     /// within one tolerance of any angle in the index.
     pub fn limits(&self) -> Limits {
         let tolerance = self.solver.tolerance_px * self.camera.pixel_scale();
-        Limits {
-            index_stars: self.index.star_count(),
-            field_stars: self.catalog.len(),
+        // A pattern table is searched without working memory of its own.
+        let (index_stars, links) = match &self.index {
             // A leg is looked up one tolerance either way; the hair more
             // covers the rounding of the two ends of that span.
-            links: 2 * self.index.most_pairs_within(2.0 * tolerance + 1e-12),
+            Index::Pairs(pairs) => (
+                pairs.star_count(),
+                2 * pairs.most_pairs_within(2.0 * tolerance + 1e-12),
+            ),
+            Index::Patterns(_) => (0, 0),
+        };
+        Limits {
+            index_stars,
+            field_stars: self.catalog.len(),
+            links,
             rejected: 64,
         }
     }
@@ -515,7 +522,7 @@ impl<'a> StarTracker<'a> {
         }
         let scene = TrackScene {
             camera: &self.camera,
-            index: &self.index,
+            index: (&self.index).into(),
             catalog: &self.catalog,
             config: &solver,
             track: &track,
@@ -603,7 +610,7 @@ impl<'a> StarTracker<'a> {
         let detections = scratch.detections().len();
         let scene = TrackScene {
             camera: &self.camera,
-            index: &self.index,
+            index: (&self.index).into(),
             catalog: &self.catalog,
             config: &self.solver,
             track: &self.track,
@@ -636,7 +643,7 @@ impl<'a> StarTracker<'a> {
         let (detections, mut work) = scratch.split();
         let scene = Scene {
             camera: &self.camera,
-            index: &self.index,
+            index: (&self.index).into(),
             catalog: &self.catalog,
             config: &self.solver,
         };

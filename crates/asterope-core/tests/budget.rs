@@ -108,7 +108,7 @@ fn row(sky: &Catalog, size: u32) -> Row {
     let track = TrackConfig::default();
     let scene = TrackScene {
         camera: &camera,
-        index: &index,
+        index: (&index).into(),
         catalog: &catalog,
         config: &solver,
         track: &track,

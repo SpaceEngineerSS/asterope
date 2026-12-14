@@ -72,6 +72,24 @@ fn main() {
         format!("pub const FRAMES: usize = {FRAMES};\npub const FRAME_PERIOD: f64 = {FRAME_PERIOD:?};\n{expected}"),
     )
     .unwrap();
+    // A table of four-star patterns for the same catalog, and the digest
+    // the image has to reach when it solves the frames through it.
+    let table = asterope_core::index::PatternIndex::for_camera(
+        &Catalog::parse(&catalog_bytes).unwrap(),
+        &camera,
+    )
+    .unwrap();
+    fs::write(out.join("patterns.astp"), table.as_bytes()).unwrap();
+    let digest = fs::read_to_string(root.join("data/parity/pattern.txt")).unwrap();
+    fs::write(
+        out.join("pattern.rs"),
+        format!(
+            "pub const PATTERN_DIGEST: u64 = 0x{};\n",
+            digest.trim()
+        ),
+    )
+    .unwrap();
+    println!("cargo:rerun-if-changed=../../data/parity/pattern.txt");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=link.x");
     println!(

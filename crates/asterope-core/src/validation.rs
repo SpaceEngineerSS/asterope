@@ -7,7 +7,7 @@ use crate::camera::Camera;
 use crate::catalog::Catalog;
 use crate::detect::{detect, CentroidMethod, DetectConfig, Frame};
 use crate::error::AsteropeError;
-use crate::index::PairIndex;
+use crate::index::IndexRef;
 use crate::math::{
     abs, cos, erf, exp, hypot, lgamma, ln, sin, sqrt, Quat, Vec3, ARCSEC, DEG, PI, TAU,
 };
@@ -79,9 +79,9 @@ pub fn disturbed_sensor(base: &SensorModel, rng: &mut Rng) -> SensorModel {
     }
 }
 
-pub fn run_trial(
+pub fn run_trial<'i>(
     catalog: &Catalog,
-    index: &PairIndex,
+    index: impl Into<IndexRef<'i>>,
     scenario: &Scenario,
     master_seed: u64,
     trial: u64,
@@ -91,10 +91,10 @@ pub fn run_trial(
 
 /// A trial whose frame is rendered from `sky` while the solver only knows
 /// `catalog`, a brighter prefix of it, as an onboard catalog would be.
-pub fn run_trial_onboard(
+pub fn run_trial_onboard<'i>(
     sky: &Catalog,
     catalog: &Catalog,
-    index: &PairIndex,
+    index: impl Into<IndexRef<'i>>,
     scenario: &Scenario,
     master_seed: u64,
     trial: u64,

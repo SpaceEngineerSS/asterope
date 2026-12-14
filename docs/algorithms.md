@@ -285,6 +285,63 @@ of it away. Of 400 mirrored fields none was accepted
 to right none solved until flipped back (`tests/mirrored_image.rs`).
 `detect::mirrored` does the flip.
 
+## Four-star patterns for narrow fields (`index/pattern.rs`, `lis.rs`)
+
+The pair index holds every pair of stars closer than the frame diagonal,
+and their number grows with the square of the star density: a 2 degree
+field needs stars to V 9.5, and its pair index is 146 MB
+(`docs/validation.md`, section 14). The pattern table is the other kind of
+index. It holds chosen groups of four stars, and its size follows the
+number of fields that tile the sky.
+
+**The pattern.** Four stars have six separations. Sorted, and the five
+smaller ones divided by the largest, they give five ratios between 0 and
+1 that do not change with the scale. Each ratio is cut into bins, and the
+five bins give the place of the pattern in an open-addressed table with
+linear probing (`docs/pattern-format.md`). A slot holds the four stars and
+nothing else: neither the ratios nor the key.
+
+**Which patterns.** Catalog stars are taken brightest first, and a star
+closer than a sixteenth of the field to one already taken is left out, so
+that a close pair costs one place and not two. Circles as wide as the
+field are laid over the whole sky on a Fibonacci lattice, 0.21 of the
+field apart, and each gives the patterns of its five brightest stars.
+Neighboring circles share most of them. The table therefore holds what a
+frame shows first wherever it points, and not the patterns of faint stars
+that a search would reach last.
+
+**The search.** The detections are thinned the same way, brightest first,
+and up to sixteen kept. Every four of them are tried, those of the
+brightest first. For four detections:
+
+1. The largest separation has to lie between the smallest and the largest
+   the table holds, within the pair tolerance.
+2. A ratio is known to twice the tolerance over the largest separation,
+   so each may fall in more than one bin. Every combination is looked up,
+   unless there are more than 243, in which case the four are passed over.
+3. Each stored pattern met from the home slot to the next empty one is
+   first compared by its largest separation alone, on the single-precision
+   directions the table carries. Nearly all patterns of other keys end
+   here.
+4. For the rest the four catalog stars are read, with proper motion and
+   aberration as the catalog has them, and the 24 ways of assigning them to
+   the detections are tried: all six separations have to agree within the
+   tolerance, and the triple product of three of them has to have the sign
+   of the observed one, as a pattern and its mirror image share every
+   separation.
+5. An assignment that passes is verified and accepted exactly as a pyramid
+   is (steps 5 to 7 above), by the same code. The count of verified
+   candidates enters the same correction.
+
+The camera's scale is known here, so step 3 and 4 compare separations and
+not ratios; the ratios only choose where to look. The search needs no
+working memory of its own beyond what the verification uses, and the same
+entry points take either index (`lis::identify_with`, and everything
+above it through `index::IndexRef`).
+
+The table names the catalog it was built from by the check of its
+records, and the search refuses any other (`IndexCatalogMismatch`).
+
 ## Attitude determination (`attitude/`)
 
 All three solvers minimize Wahba's loss for the matched pairs, with the

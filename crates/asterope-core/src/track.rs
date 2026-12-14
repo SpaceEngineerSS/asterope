@@ -5,7 +5,7 @@ use crate::camera::Camera;
 use crate::catalog::Stars;
 use crate::detect::Detection;
 use crate::error::AsteropeError;
-use crate::index::PairIndex;
+use crate::index::IndexRef;
 #[cfg(feature = "alloc")]
 use crate::lis::Solution;
 use crate::lis::{prior_fit, reweigh, Fit, StarMatch};
@@ -47,7 +47,7 @@ impl Default for TrackConfig {
 /// Everything a tracking step needs besides the detections.
 pub struct TrackScene<'a, C> {
     pub camera: &'a Camera,
-    pub index: &'a PairIndex<'a>,
+    pub index: IndexRef<'a>,
     pub catalog: &'a C,
     pub config: &'a SolverConfig,
     pub track: &'a TrackConfig,

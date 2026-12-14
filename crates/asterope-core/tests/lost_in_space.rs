@@ -255,7 +255,7 @@ fn track_sequence(
     let track = TrackConfig::default();
     let scene = TrackScene {
         camera: &camera,
-        index: &index,
+        index: (&index).into(),
         catalog: &catalog,
         config: &config,
         track: &track,

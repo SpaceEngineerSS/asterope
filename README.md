@@ -113,7 +113,7 @@ Every figure below is produced by a test in this repository;
 | Real meteor camera, 54 degree lens | 8 of 9 frames (one overcast); center declination 8.51 against 8.52 degrees, scale 24.0 against 24.03 px per degree |
 | Real star tracker test frames, 11 degree field (ESA) | 8 of 8; the same field of view to 0.02 degrees on every frame |
 | Onboard index, 558 kB, searched in place | 99.62 % (interval 99.48-99.73 %), 0 false positives |
-| Flash on a Cortex-M7 | 67 kB code, 703 kB index and catalog |
+| Flash on a Cortex-M7 | 71 kB code, 704 kB index and catalog |
 | Heap per 1024 x 1024 frame | 669 kB peak, about 20 allocations |
 | The same frame in lent memory, no allocator | 1 365 kB lent once, 0 allocations, the same bits |
 | Aberration at 34 km/s | 17.4″ error uncorrected, 0.8″ corrected |
@@ -122,6 +122,7 @@ Every figure below is produced by a test in this repository;
 | Stars weighted by centroid accuracy, 3 000 disturbed frames | median error 0.53″ against 0.80″ unweighted, 95 % within 1.22″ against 2.01″; the same frames lock |
 | 4 degree field | 99.7 % with the V 8 catalog against 27.0 % with V 6.5 |
 | 2 degree field, Tycho-2 to V 9.5 | 99.7 %, 0 false |
+| Four-star pattern table in place of the pair index | 4 degrees: 99.20 % of 10 000, 0 false, 2.6 MB against 22 MB; 2 degrees: 98.9 % of 1 000, 0 false, 15 MB against 146 MB |
 | Detector flaws all at once (vignetting, gain and dark patterns, column noise, coma, nonlinearity, blooming) | 100 % of 300, median error 1.13″ against 0.56″ ideal |
 | Rolling shutter, 60 µs a row, turning at 1 degree a second | median 37″ left in, 1.25″ undone with the known rate |
 | Planets and the Moon in the field, 483 images to V -4.7 | 100 % solved, 0 false, accuracy unchanged (0.52″ against 0.50″) |
@@ -131,10 +132,10 @@ Every figure below is produced by a test in this repository;
 | Trailed stars kept, 2 degrees a second at 0.1 s | 98.7 % lock against 1.3 % when trails are rejected |
 | A revolution at 550 km, looking away from the Earth | stars 82.8 % of the time, attitude 97.9 % with the gyro; longest gap 640 s |
 | A million fields without a sky, and a million with one | no attitude for the first; none over 0.1 degrees off for the second (upper bound 3.7e-6 each) |
-| The flight path on an emulated Cortex-M7 (QEMU) | the same quaternion bits as the desktop; 43 million instructions a frame, or 40 million without an allocator, in Rust and from C firmware |
+| The flight path on an emulated Cortex-M7 (QEMU) | the same quaternion bits as the desktop; 44 million instructions a frame, or 40 million without an allocator, in Rust and from C firmware |
 | Bits flipped in the tables after they were opened, 20 000 in each | every one found by the scrub |
 | A detector's dark pattern and 2 997 bad pixels, 40 frames | 0 solved as delivered, 40 once corrected |
-| Frames built to cost the most | a failed search takes 3 times a successful one and no more memory; detection memory is bounded by a setting (`docs/validation.md`, section 24) |
+| Frames built to cost the most | a failed search takes 4 times a successful one and no more memory; detection memory is bounded by a setting (`docs/validation.md`, section 24) |
 | Bits flipped in the index and catalog files, 40 896 single flips | every one refused by a checksum |
 | Against tetra3 on the ESA frames | 8 of 8 agree, median difference 2.4″ |
 
@@ -232,7 +233,7 @@ npx playwright test --project chromium           # one engine; PW_CHANNEL=msedge
 
 ```
 crates/asterope-core   no_std core: math, catalog, camera, detection, pair
-                      index, identification, attitude, tracking, gyro
+                      index, pattern table, identification, attitude, tracking, gyro
                       filter, stacking, calibration, aberration, refraction,
                       Sun, Moon and planets, orbit, design; the StarTracker
                       object; simulator and validation suites as features
@@ -248,6 +249,7 @@ examples/bare-metal-c C firmware for the same processor, no allocator
 xtask                 catalog builder
 data/hip80.astc        41 394 Hipparcos stars to V 8 (data/PROVENANCE.md)
 data/flight-14deg.*   onboard index and catalog for the reference camera
+data/parity*          digests every build has to reproduce
 web/                  the workbench, unit and end-to-end tests
 docs/                 integration guide, Python guide, conventions,
                       algorithms, file formats, validation, error budget
@@ -260,9 +262,8 @@ entry point and expect error values, never a panic.
 
 ## Roadmap
 
-- A pattern hash in place of the pair index for fields under 2 degrees,
-  where the pair index grows too large, and onboard index profiles for the
-  deeper catalogs.
+- The pattern table in the workbench and in the search for an unknown
+  field of view, and on a real narrow-field frame.
 - A real video and real tracker frames with motion in the test set.
 - Frames and timing from hardware: a detector, a microcontroller.
 - Elliptical orbits and a stray-light model with a baffle.

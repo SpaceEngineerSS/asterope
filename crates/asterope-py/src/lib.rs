@@ -10,7 +10,7 @@ use asterope_core::catalog::{Catalog, Designation};
 use asterope_core::detect::{detect, Frame};
 use asterope_core::filter::GyroNoise;
 use asterope_core::flight::{Fix as CoreFix, GyroAiding, StarTracker as CoreTracker};
-use asterope_core::index::PairIndex;
+use asterope_core::index::{Index, PairIndex};
 use asterope_core::lis::Solution;
 use asterope_core::math::{Quat, Vec3, ARCSEC, DEG};
 use asterope_core::pipeline::SolverConfig;
@@ -218,7 +218,7 @@ impl StarTracker {
     ) -> PyResult<StarTracker> {
         let camera = camera_for(width, height, fov_deg, k1, equidistant)?;
         let catalog = Catalog::parse(catalog).map_err(invalid)?;
-        let index = PairIndex::from_bytes(index).map_err(invalid)?.into_owned();
+        let index = Index::from_bytes(index).map_err(invalid)?.into_owned();
         Ok(StarTracker {
             inner: CoreTracker::new(camera, catalog, index).map_err(invalid)?,
             width,

@@ -54,6 +54,10 @@ include!(concat!(env!("OUT_DIR"), "/expected.rs"));
 
 static CATALOG: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
 static INDEX: &[u8] = include_bytes!("../../../data/flight-14deg.asti");
+#[cfg(feature = "heap")]
+static PATTERNS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/patterns.astp"));
+#[cfg(feature = "heap")]
+include!(concat!(env!("OUT_DIR"), "/pattern.rs"));
 
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 1024;
@@ -457,7 +461,70 @@ fn run() -> Result<bool, fmt::Error> {
             stack_in_use()
         )?;
     }
+
+    // The same frames through a table of four-star patterns, in lent
+    // memory, each by a search. The heap is given back first.
+    drop(tracker);
+    HEAP.used.store(0, Ordering::Relaxed);
+    all_equal &= patterns(&mut out, per_tick)?;
     Ok(all_equal)
+}
+
+/// Solves both frames through the pattern table and compares the digest
+/// of the attitudes with the recorded one (`data/parity/pattern.txt`).
+#[cfg(feature = "heap")]
+fn patterns(out: &mut Console, per_tick: f64) -> Result<bool, fmt::Error> {
+    use asterope_core::scratch::{Scratch, ScratchMemory};
+
+    let Ok(camera) = Camera::from_fov(WIDTH as u32, HEIGHT as u32, 14.0 * DEG) else {
+        return Ok(false);
+    };
+    let Ok(tracker) = StarTracker::in_place(camera, CATALOG, PATTERNS) else {
+        writeln!(out, "the pattern table could not be opened")?;
+        return Ok(false);
+    };
+    let limits = tracker.limits();
+    let mut memory = ScratchMemory::new(&tracker.scratch_layout(&limits));
+    let Ok(mut scratch) = Scratch::from_parts(
+        memory.parts(),
+        camera.width,
+        camera.height,
+        &tracker.solver().detect,
+        &limits,
+    ) else {
+        return Ok(false);
+    };
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    let mut feed = |value: u64| {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    };
+    for index in 0..FRAMES {
+        restart_clock();
+        let fix = tracker.solve_in(frame(index), &mut scratch);
+        let instructions = ticks() as f64 * per_tick;
+        let Some(q) = fix.ok().and_then(|fix| fix.attitude()) else {
+            writeln!(out, "pattern table, frame {index}: not solved")?;
+            return Ok(false);
+        };
+        for value in [q.x, q.y, q.z, q.w] {
+            feed(value.to_bits());
+        }
+        feed(scratch.matches().len() as u64);
+        writeln!(
+            out,
+            "pattern table, frame {index}: solved, instructions: {instructions:.0}"
+        )?;
+    }
+    let equal = hash == PATTERN_DIGEST;
+    writeln!(
+        out,
+        "pattern table of {} bytes: digest {hash:016x}, equal to the recorded one: {equal}",
+        PATTERNS.len()
+    )?;
+    Ok(equal)
 }
 
 /// Instructions of the parts of one frame: the background mesh, the

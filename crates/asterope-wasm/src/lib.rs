@@ -252,6 +252,11 @@ pub fn advance_pointing(pointing: &[f64], rate: &[f64], dt: f64) -> Result<Vec<f
     js(engine::advance_pointing(pointing, rate, dt))
 }
 
+#[wasm_bindgen(js_name = patternParityDigest)]
+pub fn pattern_parity_digest() -> Result<String, JsError> {
+    engine::pattern_parity_digest().map_err(|message| JsError::new(&message))
+}
+
 #[wasm_bindgen(js_name = parityDigest)]
 pub fn parity_digest() -> Result<String, JsError> {
     engine::parity_digest().map_err(|message| JsError::new(&message))

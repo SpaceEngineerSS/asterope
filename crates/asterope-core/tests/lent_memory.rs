@@ -199,6 +199,10 @@ impl Stars for Watched<'_> {
         self.view.len()
     }
 
+    fn records_crc(&self) -> u32 {
+        self.view.records_crc()
+    }
+
     fn mag_limit(&self) -> f64 {
         self.view.mag_limit()
     }

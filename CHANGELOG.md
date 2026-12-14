@@ -23,11 +23,19 @@ emulated Cortex-M7.
 - `StarTracker::scrub` and `scrub_step` look the index and the catalog over
   again for bits that changed in memory. `CatalogView::parse_strict` and
   `PairIndex::from_bytes_strict` refuse a file whose header has no check.
-- A frame takes 38 % of the instructions it took on an emulated
-  Cortex-M7 (43 million against 113 million), by three changes to
+- A frame takes 39 % of the instructions it took on an emulated
+  Cortex-M7 (44 million against 113 million), by three changes to
   detection that leave every bit as it was: mesh statistics from counts instead of a
   sort, dark pixels passed over with one comparison, and the background
   under a centroid window read from the column table.
+- `index::PatternIndex`: a table of four-star patterns for narrow fields
+  (`.astp`, `docs/pattern-format.md`), searched in place and without
+  working memory of its own. At 4 degrees it locks on 99.20 % of 10 000
+  frames in 2.6 MB where the pair index takes 22 MB for 99.58 %; at 2
+  degrees with Tycho-2, 98.9 % of 1 000 in 15 MB against 146 MB. No false
+  lock in either. `index::Index` is either kind of index, and
+  `StarTracker`, `solve_frame`, `lis::identify_with` and the C and Python
+  interfaces take both. `asterope build-index --patterns` writes one.
 - `DetectConfig::flight` and `SolverConfig::flight`: settings that bound
   the working memory.
 - `preprocess::Preprocess`: a dark frame subtracted and bad pixels replaced
@@ -64,6 +72,9 @@ emulated Cortex-M7.
   catalog or one read in place.
 - `track::TrackScene` and the functions that took `&Catalog` are generic
   over the `Stars` trait; code that passes a `Catalog` compiles unchanged.
+- `StarTracker::index` returns an `index::Index`, and `track::TrackScene`
+  holds an `index::IndexRef` (`(&index).into()`).
+  The `Stars` trait has a method `records_crc`.
 - `asterope_tracker_free` leaves alone a tracker made by
   `asterope_tracker_init`.
 

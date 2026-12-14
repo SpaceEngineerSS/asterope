@@ -187,7 +187,7 @@ section 7):
 
 | | 1024 x 1024 frame, on the heap | in lent memory |
 |---|---|---|
-| Code, Cortex-M7, size-optimized | 67 kB | 67 kB |
+| Code, Cortex-M7, size-optimized | 71 kB | 71 kB |
 | Index and catalog in read-only storage | 558 kB + 142 kB | 558 kB + 142 kB |
 | Catalog decoded on the heap, once | 426 kB | none: read in place |
 | Working memory per frame | 669 kB at the peak (detection); 54 kB (identification); 23 kB (tracking step) | 1 365 kB, lent once |
@@ -213,7 +213,7 @@ allocations, about 1 MB).
 
 Time on a desktop processor, single thread: 3.9 ms detection and 0.17 ms
 identification per frame; a tracking step replaces the identification. On an
-emulated Cortex-M7 a frame takes 43 million instructions on the heap and 40
+emulated Cortex-M7 a frame takes 44 million instructions on the heap and 40
 million in lent memory, and gives the same bits as the desktop
 (`docs/validation.md`, section 20). **There is no timing
 on a real microcontroller.** Detection is a few passes over the image in
@@ -346,16 +346,30 @@ has to follow:
 | Field | Catalog | Stars | Index |
 |---|---|---|---|
 | 8 degrees and wider | the built-in `hip65`, V 6.5 | 8 870 | 0.2 to 4 MB |
-| down to 4 degrees | `data/hip80.astc`, V 8 | 41 394 | 22 MB at 4 degrees |
-| down to 2 degrees | Hipparcos and Tycho-2 to V 9.5, built with `cargo run -p xtask -- build-tycho` | 212 470 | 146 MB at 2 degrees |
+| down to 4 degrees | `data/hip80.astc`, V 8 | 41 394 | pair index 22 MB at 4 degrees; pattern table 2.6 MB |
+| down to 2 degrees | Hipparcos and Tycho-2 to V 9.5, built with `cargo run -p xtask -- build-tycho` | 212 470 | pair index 146 MB at 2 degrees; pattern table 15 MB |
 
 The detector has to reach those stars, which is a matter of aperture and
 exposure; the Design bench and `asterope design` say whether a camera
 does. Catalogs of more than 65 535 stars are written with the wide index
 records, which every reader takes. The Tycho-2 catalog is not in the
 repository; `data/PROVENANCE.md` says where its source is and how it is
-built. No onboard profile has been sized for either deep catalog: the
-figures above are for the whole sky and the full pair index.
+built. The figures are for the whole sky and the whole catalog, which a
+pattern table needs beside it (1 MB and 5 MB).
+
+For these fields the pattern table is the index to carry
+(`docs/validation.md`, section 28):
+
+```
+asterope build-index --patterns data/hip80.astc narrow.astp --fov 4
+asterope solve frame.fits --fov 4 --catalog data/hip80.astc --index narrow.astp
+```
+
+A `.astp` file goes wherever a `.asti` file goes: `StarTracker::from_bytes`
+and `in_place`, the C interface and the Python one tell them apart by their
+first bytes. The table works only with the catalog it was built from,
+whole; it is refused with any other. The search through it takes no
+working memory of its own, so `StarTracker::limits` asks for none.
 
 ## File integrity
 

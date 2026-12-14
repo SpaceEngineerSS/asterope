@@ -993,7 +993,7 @@ impl Engine {
         let catalog = self.catalog_for(context.current_epoch);
         let scene = TrackScene {
             camera: &context.camera,
-            index: &context.index,
+            index: (&context.index).into(),
             catalog,
             config: &config,
             track: &TrackConfig {
@@ -1336,6 +1336,62 @@ pub fn parity_digest() -> EngineResult<String> {
     Ok(format!("{hash:016x}"))
 }
 
+/// Hex digest of two frames solved through a table of four-star patterns
+/// (FNV-1a over the bits of each attitude and the number of matched stars):
+/// the frames the emulated processor is given, the 5 923 brightest stars as
+/// the catalog, the table built here. `data/parity/pattern.txt` holds the
+/// value every build must give.
+pub fn pattern_parity_digest() -> EngineResult<String> {
+    use asterope_core::flight::StarTracker;
+    use asterope_core::index::PatternIndex;
+
+    let fail = |error: asterope_core::AsteropeError| error.to_string();
+    let sky = Catalog::parse(asterope_catalog::HIP65).map_err(fail)?;
+    let faintest = sky.stars().get(5922).map_or(0.0, |star| star.mag);
+    let catalog = sky.brighter_than(faintest);
+    let camera = Camera::from_fov(1024, 1024, 14.0 * DEG).map_err(fail)?;
+    let table = PatternIndex::for_camera(&catalog, &camera).map_err(fail)?;
+    let mut tracker = StarTracker::new(camera, catalog, table).map_err(fail)?;
+    tracker.set_solver(SolverConfig::flight(&camera));
+
+    let rate = Vec3::new(0.2 * DEG, -0.1 * DEG, 0.3 * DEG);
+    let mut attitude = Quat::from_matrix(&attitude_from_radec_roll(RaDecRoll {
+        ra: 83.8 * DEG,
+        dec: -5.4 * DEG,
+        roll: 12.0 * DEG,
+    }))
+    .ok_or("no attitude")?;
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    let mut feed = |value: u64| {
+        for byte in value.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    };
+    for frame in 0..2u64 {
+        let sensor = SensorModel {
+            body_rate: rate,
+            ..SensorModel::default()
+        };
+        let image = simulate(
+            sky.stars(),
+            &attitude.to_matrix(),
+            &camera,
+            &sensor,
+            40 + frame,
+        )
+        .map_err(fail)?;
+        attitude = propagate(attitude, rate, 0.2);
+        let fix = tracker.solve(&image.pixels).map_err(fail)?;
+        let solution = fix.solution.ok_or("the frame was not solved")?;
+        for value in [solution.q.x, solution.q.y, solution.q.z, solution.q.w] {
+            feed(value.to_bits());
+        }
+        feed(solution.matches.len() as u64);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
 pub fn default_sensor() -> Vec<f64> {
     let mut values = sensor_to(&SensorModel::default());
     put(&mut values, SENSOR_HOT_PIXEL_SEED, 1.0);
@@ -1546,6 +1602,16 @@ mod tests {
         assert_eq!(events[0], 0.0);
         assert!(events[1..].iter().all(|e| *e == 1.0), "{events:?}");
         assert!(engine.track_step(&solver[..3], 0.25, 3).is_err());
+    }
+
+    #[test]
+    fn pattern_digest_matches_the_recorded_value() {
+        let digest = pattern_parity_digest().unwrap();
+        println!("pattern digest {digest}");
+        assert_eq!(
+            digest,
+            include_str!("../../../data/parity/pattern.txt").trim()
+        );
     }
 
     #[test]

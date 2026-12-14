@@ -9,7 +9,7 @@ use crate::catalog::Stars;
 use crate::detect::{detect, DetectOutput};
 use crate::detect::{detect_in, DetectConfig, DetectStats, Detection, Frame};
 use crate::error::AsteropeError;
-use crate::index::PairIndex;
+use crate::index::IndexRef;
 use crate::lis::{reweigh, search, LisConfig, LisFit};
 #[cfg(feature = "alloc")]
 use crate::lis::{LisOutput, Solution};
@@ -180,10 +180,10 @@ impl SolverConfig {
 /// of pyramids already verified for the same frame with other cameras; the
 /// search stops once the running total would exceed `pyramid_cap`.
 #[cfg(feature = "alloc")]
-pub fn identify_detections<C: Stars>(
+pub fn identify_detections<'i, C: Stars>(
     detections: &[Detection],
     camera: &Camera,
-    index: &PairIndex,
+    index: impl Into<IndexRef<'i>>,
     catalog: &C,
     config: &SolverConfig,
     prior_pyramids: u32,
@@ -193,7 +193,7 @@ pub fn identify_detections<C: Stars>(
     let (_, mut work) = scratch.split();
     let scene = Scene {
         camera,
-        index,
+        index: index.into(),
         catalog,
         config,
     };
@@ -213,7 +213,7 @@ pub fn identify_detections<C: Stars>(
 /// Camera, index, catalog and settings of one identification.
 pub(crate) struct Scene<'a, C> {
     pub camera: &'a Camera,
-    pub index: &'a PairIndex<'a>,
+    pub index: IndexRef<'a>,
     pub catalog: &'a C,
     pub config: &'a SolverConfig,
 }
@@ -312,10 +312,10 @@ pub struct FrameResult {
 }
 
 #[cfg(feature = "alloc")]
-pub fn solve_frame<C: Stars>(
+pub fn solve_frame<'i, C: Stars>(
     frame: &Frame,
     camera: &Camera,
-    index: &PairIndex,
+    index: impl Into<IndexRef<'i>>,
     catalog: &C,
     config: &SolverConfig,
 ) -> Result<FrameResult, AsteropeError> {
@@ -344,10 +344,10 @@ pub struct FrameFit {
 }
 
 /// Solves one frame in the memory of `scratch` and nowhere else.
-pub fn solve_frame_in<C: Stars>(
+pub fn solve_frame_in<'i, C: Stars>(
     frame: &Frame,
     camera: &Camera,
-    index: &PairIndex,
+    index: impl Into<IndexRef<'i>>,
     catalog: &C,
     config: &SolverConfig,
     scratch: &mut Scratch,
@@ -359,7 +359,7 @@ pub fn solve_frame_in<C: Stars>(
     let (detections, mut work) = scratch.split();
     let scene = Scene {
         camera,
-        index,
+        index: index.into(),
         catalog,
         config,
     };

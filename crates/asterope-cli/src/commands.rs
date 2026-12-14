@@ -18,7 +18,7 @@ use asterope_core::camera::{Camera, Distortion, Projection};
 use asterope_core::catalog::{Catalog, Designation};
 use asterope_core::detect::{detect, Frame};
 use asterope_core::flight::{Fix, StarTracker};
-use asterope_core::index::{IndexConfig, PairIndex};
+use asterope_core::index::{Index, IndexConfig, PairIndex, PatternConfig, PatternIndex};
 use asterope_core::lis::Solution;
 use asterope_core::math::{Quat, Vec3, ARCSEC, DEG};
 use asterope_core::pipeline::SolverConfig;
@@ -368,7 +368,7 @@ pub fn solve(args: &[String]) -> CommandResult {
     let solved = if let Some(index_path) = args.text("index") {
         let camera = known.ok_or("--index needs the camera it was built for: --fov or --camera")?;
         let bytes = fs::read(index_path)?;
-        let index = PairIndex::from_bytes(&bytes).map_err(text)?;
+        let index = Index::from_bytes(&bytes).map_err(text)?;
         let mut tracker = StarTracker::new(camera, catalog, index).map_err(text)?;
         tracker.set_solver(solver);
         let Fix {
@@ -599,8 +599,9 @@ pub fn build_index(args: &[String]) -> CommandResult {
             "max-angle",
             "catalog-out",
             "catalog-margin",
+            "stars-per-circle",
         ],
-        &[],
+        &["patterns"],
     )?;
     let (input, output) = match (args.text("builtin"), args.positional()) {
         (Some(name), [output]) => (Cow::Borrowed(builtin(name)?), output),
@@ -620,6 +621,9 @@ pub fn build_index(args: &[String]) -> CommandResult {
         fov * DEG,
     )
     .map_err(text)?;
+    if args.switch("patterns") {
+        return build_patterns(&args, catalog, &camera, output);
+    }
     let mut config = IndexConfig::for_camera(
         &catalog,
         &camera,
@@ -655,6 +659,49 @@ pub fn build_index(args: &[String]) -> CommandResult {
             "{} stars (V <= {:.2}), {} bytes -> {}",
             onboard.len(),
             onboard.mag_limit(),
+            bytes.len(),
+            path
+        );
+    }
+    Ok(())
+}
+
+/// `build-index --patterns`: a table of four-star patterns (`.astp`) for a
+/// narrow field. The table names the catalog it was built from, so with
+/// `--mag` the cut catalog has to be written as well and used with it.
+fn build_patterns(args: &Args, catalog: Catalog, camera: &Camera, output: &str) -> CommandResult {
+    let cut = args.value::<f64>("mag")?;
+    if cut.is_some() && args.text("catalog-out").is_none() {
+        return Err("--patterns with --mag needs --catalog-out: the table only works with the catalog it was built from".into());
+    }
+    let catalog = match cut {
+        Some(mag) => catalog.brighter_than(mag),
+        None => catalog,
+    };
+    let mut config = PatternConfig::for_camera(&catalog, camera).map_err(text)?;
+    if let Some(stars) = args.value::<u32>("stars-per-circle")? {
+        config.per_field = stars;
+    }
+    let index = PatternIndex::build(&catalog, &config).map_err(text)?;
+    let bytes = index.as_bytes();
+    PatternIndex::from_bytes(bytes).map_err(text)?;
+    fs::write(output, bytes)?;
+    println!(
+        "{} stars, {} patterns of the {} brightest in circles {:.2} deg wide, {} bytes -> {}",
+        index.star_count(),
+        index.pattern_count(),
+        config.per_field,
+        config.max_angle / DEG,
+        bytes.len(),
+        output
+    );
+    if let Some(path) = args.text("catalog-out") {
+        let bytes = catalog.encode();
+        fs::write(path, &bytes)?;
+        println!(
+            "{} stars (V <= {:.2}), {} bytes -> {}",
+            catalog.len(),
+            catalog.mag_limit(),
             bytes.len(),
             path
         );
@@ -719,11 +766,12 @@ pub fn replay(args: &[String]) -> CommandResult {
     let index = match args.text("index") {
         Some(path) => {
             stored = fs::read(path)?;
-            PairIndex::from_bytes(&stored).map_err(text)?
+            Index::from_bytes(&stored).map_err(text)?
         }
-        None => {
-            PairIndex::for_camera(&catalog, &camera, STARS_PER_FIELD, BLEND_PIXELS).map_err(text)?
-        }
+        None => Index::Pairs(
+            PairIndex::for_camera(&catalog, &camera, STARS_PER_FIELD, BLEND_PIXELS)
+                .map_err(text)?,
+        ),
     };
     let mut tracker = StarTracker::new(camera, catalog, index).map_err(text)?;
     tracker.set_solver(solver);

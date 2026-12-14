@@ -26,6 +26,7 @@ const sources = [
   'README.md',
   'docs/integration.md',
   'docs/index-format.md',
+  'docs/pattern-format.md',
   'docs/catalog-format.md',
   'docs/python.md',
   'data/PROVENANCE.md',
@@ -61,6 +62,11 @@ function option(args, name, fallback) {
 /** Gives a command the files it reads and a reader would already have. */
 function prepare(args, cwd) {
   const [command] = args;
+  // The deep catalog is in the repository; a reader has it where it is.
+  const deep = 'data/hip80.astc';
+  if (args.includes(deep) && !existsSync(path.join(cwd, deep))) {
+    cpSync(path.join(root, deep), path.join(cwd, deep));
+  }
   const inputs = args.slice(1).filter((arg, i, rest) => !arg.startsWith('--') && !(rest[i - 1] ?? '').startsWith('--'));
   for (const input of inputs) {
     const target = path.join(cwd, input);

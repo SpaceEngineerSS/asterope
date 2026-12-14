@@ -119,6 +119,10 @@ pub trait Stars {
         self.star(index).map(|s| s.hip)
     }
 
+    /// CRC-32 of the star records as a catalog file holds them. It names
+    /// the catalog: a pattern table carries the one it was built from.
+    fn records_crc(&self) -> u32;
+
     /// Calls `visit` with every star no fainter than `faintest` that lies
     /// within `reach` radians of `axis`, in catalog order. Stars farther
     /// out may be passed as well; the visitor makes the exact test.
@@ -411,6 +415,10 @@ impl Stars for CatalogView<'_> {
         Some(u32::from_le_bytes([h0, h1, h2, h3]))
     }
 
+    fn records_crc(&self) -> u32 {
+        self.checksum
+    }
+
     fn gather<F>(
         &self,
         axis: Vec3,
@@ -469,6 +477,14 @@ impl Stars for CatalogStore<'_> {
         }
     }
 
+    fn records_crc(&self) -> u32 {
+        match self {
+            CatalogStore::InPlace(view) => view.records_crc(),
+            #[cfg(feature = "alloc")]
+            CatalogStore::Decoded(catalog) => catalog.records_crc(),
+        }
+    }
+
     fn mag_limit(&self) -> f64 {
         match self {
             CatalogStore::InPlace(view) => view.mag_limit(),
@@ -517,6 +533,8 @@ pub struct Catalog {
     stars: Vec<Star>,
     epoch_year: f64,
     mag_limit: f64,
+    /// CRC-32 of the records a file of these stars holds.
+    records: u32,
 }
 
 #[cfg(feature = "alloc")]
@@ -531,6 +549,10 @@ impl Stars for Catalog {
 
     fn star(&self, index: usize) -> Option<Star> {
         self.stars.get(index).copied()
+    }
+
+    fn records_crc(&self) -> u32 {
+        self.records
     }
 
     fn gather<F>(
@@ -565,6 +587,24 @@ fn quantize_i16(value: f64) -> i16 {
     }
 }
 
+/// The records of a catalog file for these stars.
+#[cfg(feature = "alloc")]
+fn records(stars: &[Star]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(stars.len() * RECORD_LEN);
+    for star in stars {
+        payload.extend_from_slice(&star.hip.to_le_bytes());
+        payload.extend_from_slice(&(star.dir.x as f32).to_le_bytes());
+        payload.extend_from_slice(&(star.dir.y as f32).to_le_bytes());
+        payload.extend_from_slice(&(star.dir.z as f32).to_le_bytes());
+        payload.extend_from_slice(&quantize_i16(star.pm_ra / PM_UNIT_MAS).to_le_bytes());
+        payload.extend_from_slice(&quantize_i16(star.pm_dec / PM_UNIT_MAS).to_le_bytes());
+        payload.extend_from_slice(&quantize_i16(star.mag * 1000.0).to_le_bytes());
+        let b_v = star.b_v.map_or(B_V_MISSING, |v| quantize_i16(v * 1000.0));
+        payload.extend_from_slice(&b_v.to_le_bytes());
+    }
+    payload
+}
+
 #[cfg(feature = "alloc")]
 impl Catalog {
     /// Builds a catalog from stars, sorting them by ascending magnitude.
@@ -572,6 +612,7 @@ impl Catalog {
         stars.sort_by(|a, b| a.mag.total_cmp(&b.mag).then(a.hip.cmp(&b.hip)));
         let mag_limit = stars.last().map_or(0.0, |s| s.mag);
         Catalog {
+            records: crc32(&records(&stars)),
             stars,
             epoch_year,
             mag_limit,
@@ -593,6 +634,7 @@ impl Catalog {
             stars,
             epoch_year: header.epoch_year,
             mag_limit: header.mag_limit,
+            records: header.checksum,
         })
     }
 
@@ -619,18 +661,7 @@ impl Catalog {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(self.stars.len() * RECORD_LEN);
-        for star in &self.stars {
-            payload.extend_from_slice(&star.hip.to_le_bytes());
-            payload.extend_from_slice(&(star.dir.x as f32).to_le_bytes());
-            payload.extend_from_slice(&(star.dir.y as f32).to_le_bytes());
-            payload.extend_from_slice(&(star.dir.z as f32).to_le_bytes());
-            payload.extend_from_slice(&quantize_i16(star.pm_ra / PM_UNIT_MAS).to_le_bytes());
-            payload.extend_from_slice(&quantize_i16(star.pm_dec / PM_UNIT_MAS).to_le_bytes());
-            payload.extend_from_slice(&quantize_i16(star.mag * 1000.0).to_le_bytes());
-            let b_v = star.b_v.map_or(B_V_MISSING, |v| quantize_i16(v * 1000.0));
-            payload.extend_from_slice(&b_v.to_le_bytes());
-        }
+        let payload = records(&self.stars);
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -685,6 +716,7 @@ impl Catalog {
             .collect();
         Catalog {
             mag_limit: stars.last().map_or(0.0, |s| s.mag),
+            records: crc32(&records(&stars)),
             stars,
             epoch_year: self.epoch_year,
         }
@@ -716,6 +748,7 @@ impl Catalog {
             stars: self.stars.iter().map(|s| s.propagated(years)).collect(),
             epoch_year,
             mag_limit: self.mag_limit,
+            records: self.records,
         }
     }
 }

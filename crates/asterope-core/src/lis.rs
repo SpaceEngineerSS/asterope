@@ -16,7 +16,8 @@ use crate::attitude::{
 };
 use crate::catalog::Stars;
 use crate::error::AsteropeError;
-use crate::index::{IndexView, Pair, PairIndex, PairRange};
+use crate::index::pattern::{ratio_bin, ratios, separations};
+use crate::index::{IndexRef, IndexView, Pair, PairIndex, PairRange, PatternIndex};
 use crate::math::{abs, cos, sqrt, Mat3, Quat, Vec3, ARCSEC, PI};
 use crate::scratch::{Claim, FieldStar, FitScratch, Scratch, SearchScratch, SolveScratch, Store};
 
@@ -785,7 +786,9 @@ impl<C: Stars> Scene<'_, C> {
     }
 }
 
-impl<C: Stars> Search<'_, '_, C> {
+impl<C: Stars> Scene<'_, C> {
+    /// Tests four detections taken for four catalog stars against the
+    /// whole field. `attempts` counts this candidate and those before it.
     fn verify(
         &self,
         pyramid: [usize; 4],
@@ -795,12 +798,9 @@ impl<C: Stars> Search<'_, '_, C> {
     ) -> Result<Option<Fit>, AsteropeError> {
         let mut seed = [(0u32, 0u32); 4];
         for (target, (d, s)) in seed.iter_mut().zip(pyramid.iter().zip(stars.iter())) {
-            let Some(star) = self.index.star(*s) else {
-                return Ok(None);
-            };
-            *target = (*d as u32, star.catalog_index);
+            *target = (*d as u32, *s);
         }
-        let scene = self.scene();
+        let scene = self;
         let mut first_fit = [Observation {
             body: Vec3::ZERO,
             reference: Vec3::ZERO,
@@ -864,6 +864,25 @@ impl<C: Stars> Search<'_, '_, C> {
             }
         }
         Ok(Some(first))
+    }
+}
+
+impl<C: Stars> Search<'_, '_, C> {
+    fn verify(
+        &self,
+        pyramid: [usize; 4],
+        stars: [u32; 4],
+        attempts: u32,
+        scratch: &mut SolveScratch,
+    ) -> Result<Option<Fit>, AsteropeError> {
+        let mut places = [0u32; 4];
+        for (target, s) in places.iter_mut().zip(stars.iter()) {
+            let Some(star) = self.index.star(*s) else {
+                return Ok(None);
+            };
+            *target = star.catalog_index;
+        }
+        self.scene().verify(pyramid, places, attempts, scratch)
     }
 
     fn scene(&self) -> Scene<'_, C> {
@@ -956,7 +975,7 @@ pub fn identify<C: Stars>(
     let mut scratch = Scratch::growing();
     let found = search(
         bodies,
-        index,
+        index.into(),
         catalog,
         config,
         &mut scratch.search,
@@ -985,7 +1004,53 @@ pub fn identify_in<C: Stars>(
 ) -> Result<LisFit, AsteropeError> {
     search(
         bodies,
-        index,
+        index.into(),
+        catalog,
+        config,
+        &mut scratch.search,
+        &mut scratch.solve,
+    )
+}
+
+/// [`identify`] with either kind of index.
+#[cfg(feature = "alloc")]
+pub fn identify_with<'i, C: Stars>(
+    bodies: &[Vec3],
+    index: impl Into<IndexRef<'i>>,
+    catalog: &C,
+    config: &LisConfig,
+) -> LisOutput {
+    let mut scratch = Scratch::growing();
+    let found = search(
+        bodies,
+        index.into(),
+        catalog,
+        config,
+        &mut scratch.search,
+        &mut scratch.solve,
+    );
+    match found {
+        Ok(found) => LisOutput {
+            solution: found.fit.map(|fit| Solution::new(&fit, scratch.matches())),
+            triads_tested: found.triads_tested,
+            pyramids_tested: found.pyramids_tested,
+        },
+        Err(_) => LisOutput::default(),
+    }
+}
+
+/// [`identify_in`] with either kind of index. A pattern table built from
+/// another catalog is refused with `IndexCatalogMismatch`.
+pub fn identify_with_in<'i, C: Stars>(
+    bodies: &[Vec3],
+    index: impl Into<IndexRef<'i>>,
+    catalog: &C,
+    config: &LisConfig,
+    scratch: &mut Scratch,
+) -> Result<LisFit, AsteropeError> {
+    search(
+        bodies,
+        index.into(),
         catalog,
         config,
         &mut scratch.search,
@@ -994,6 +1059,311 @@ pub fn identify_in<C: Stars>(
 }
 
 pub(crate) fn search<C: Stars>(
+    bodies: &[Vec3],
+    index: IndexRef,
+    catalog: &C,
+    config: &LisConfig,
+    memory: &mut SearchScratch,
+    solve: &mut SolveScratch,
+) -> Result<LisFit, AsteropeError> {
+    match index {
+        IndexRef::Pairs(index) => search_pairs(bodies, index, catalog, config, memory, solve),
+        IndexRef::Patterns(index) => search_patterns(bodies, index, catalog, config, solve),
+    }
+}
+
+/// Most detections that patterns are formed from.
+const MAX_PICKS: usize = 16;
+/// Most sets of ratio bins looked up for one pattern of detections.
+const MAX_KEYS: usize = 243;
+/// Allowance, in radians, for the single precision of the table's star
+/// directions when a stored pattern is first compared with an observed one.
+const TABLE_SLACK: f64 = 1e-5;
+/// Stored patterns remembered while one observed pattern is looked up, so
+/// that one reached from two sets of bins is tested once.
+const SEEN: usize = 8;
+/// Which of the six separations (01, 02, 03, 12, 13, 23) joins two corners.
+const EDGE: [[usize; 4]; 4] = [[0, 0, 1, 2], [0, 0, 3, 4], [1, 3, 0, 5], [2, 4, 5, 0]];
+const ORDERS: [[usize; 4]; 24] = [
+    [0, 1, 2, 3],
+    [0, 1, 3, 2],
+    [0, 2, 1, 3],
+    [0, 2, 3, 1],
+    [0, 3, 1, 2],
+    [0, 3, 2, 1],
+    [1, 0, 2, 3],
+    [1, 0, 3, 2],
+    [1, 2, 0, 3],
+    [1, 2, 3, 0],
+    [1, 3, 0, 2],
+    [1, 3, 2, 0],
+    [2, 0, 1, 3],
+    [2, 0, 3, 1],
+    [2, 1, 0, 3],
+    [2, 1, 3, 0],
+    [2, 3, 0, 1],
+    [2, 3, 1, 0],
+    [3, 0, 1, 2],
+    [3, 0, 2, 1],
+    [3, 1, 0, 2],
+    [3, 1, 2, 0],
+    [3, 2, 0, 1],
+    [3, 2, 1, 0],
+];
+
+fn edge(separations: &[f64; 6], a: usize, b: usize) -> Option<f64> {
+    separations.get(*EDGE.get(a)?.get(b)?).copied()
+}
+
+/// One observed pattern being looked up in the table.
+struct Quad<'s> {
+    /// Detection indices of its four stars.
+    detections: [usize; 4],
+    dirs: [Vec3; 4],
+    separations: [f64; 6],
+    /// Cosines between which the smallest product of two directions of a
+    /// stored pattern must lie for its largest separation to agree.
+    cos_low: f64,
+    cos_high: f64,
+    seen: [[u32; 4]; SEEN],
+    seen_count: usize,
+    tolerance: f64,
+    config: &'s LisConfig,
+}
+
+/// The pattern search over a table of four-star patterns. It takes no
+/// working memory beyond what the verification of a candidate uses.
+fn search_patterns<C: Stars>(
+    bodies: &[Vec3],
+    index: &PatternIndex,
+    catalog: &C,
+    config: &LisConfig,
+    solve: &mut SolveScratch,
+) -> Result<LisFit, AsteropeError> {
+    let mut output = LisFit::default();
+    solve.matches.clear();
+    if bodies.len() < 4 || !(config.tolerance > 0.0) || !(config.match_radius > 0.0) {
+        return Ok(output);
+    }
+    if catalog.records_crc() != index.catalog_crc() {
+        return Err(AsteropeError::IndexCatalogMismatch);
+    }
+    let view = index.view();
+    let table = index.config();
+    let tolerance = config.tolerance;
+    let bins = view.bins();
+
+    // The table holds no star that has a brighter one within its
+    // separation; the detections are thinned the same way.
+    let cos_close = cos((table.separation - 2.0 * tolerance).max(0.0));
+    let mut picks = [0usize; MAX_PICKS];
+    let mut count = 0;
+    let most = config.pattern_stars.min(MAX_PICKS);
+    for (detection, body) in bodies.iter().enumerate() {
+        if count >= most {
+            break;
+        }
+        let crowded = picks.iter().take(count).any(|pick| {
+            bodies
+                .get(*pick)
+                .is_some_and(|other| other.dot(*body) > cos_close)
+        });
+        if crowded {
+            continue;
+        }
+        if let Some(slot) = picks.get_mut(count) {
+            *slot = detection;
+            count += 1;
+        }
+    }
+
+    let scene = Scene {
+        bodies,
+        catalog,
+        config,
+    };
+    // Patterns of the brightest detections first.
+    for d in 3..count {
+        for c in 2..d {
+            for b in 1..c {
+                for a in 0..b {
+                    if output.triads_tested as usize >= config.max_triads {
+                        solve.matches.clear();
+                        return Ok(output);
+                    }
+                    output.triads_tested += 1;
+                    let mut detections = [0usize; 4];
+                    let mut dirs = [Vec3::ZERO; 4];
+                    for ((detection, dir), pick) in
+                        detections.iter_mut().zip(dirs.iter_mut()).zip([a, b, c, d])
+                    {
+                        let (Some(at), Some(body)) = (
+                            picks.get(pick),
+                            picks.get(pick).and_then(|at| bodies.get(*at)),
+                        ) else {
+                            continue;
+                        };
+                        *detection = *at;
+                        *dir = *body;
+                    }
+                    let six = separations(&dirs);
+                    let (largest, five) = ratios(&six);
+                    if !(largest <= table.max_angle + tolerance)
+                        || !(largest >= table.min_angle - tolerance)
+                        || !(largest > 0.0)
+                    {
+                        continue;
+                    }
+                    let spread = 2.0 * tolerance / largest + 1e-9;
+                    let low = five.map(|ratio| ratio_bin((ratio - spread).max(0.0), bins));
+                    let high = five.map(|ratio| ratio_bin((ratio + spread).min(1.0), bins));
+                    let keys = low
+                        .iter()
+                        .zip(high.iter())
+                        .fold(1usize, |n, (l, h)| n.saturating_mul((h - l) as usize + 1));
+                    if keys > MAX_KEYS {
+                        continue;
+                    }
+                    let mut quad = Quad {
+                        detections,
+                        dirs,
+                        separations: six,
+                        cos_low: cos((largest + tolerance + TABLE_SLACK).min(PI)),
+                        cos_high: cos((largest - tolerance - TABLE_SLACK).max(0.0)),
+                        seen: [[u32::MAX; 4]; SEEN],
+                        seen_count: 0,
+                        tolerance,
+                        config,
+                    };
+                    let mut key = low;
+                    loop {
+                        let stop = view.probe(&key, |stars| {
+                            quad.test(stars, &view, &scene, &mut output, solve)
+                        })?;
+                        if stop {
+                            if output.fit.is_none() {
+                                solve.matches.clear();
+                            }
+                            return Ok(output);
+                        }
+                        if !advance(&mut key, &low, &high) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    solve.matches.clear();
+    Ok(output)
+}
+
+/// Steps `key` to the next set of bins between `low` and `high`, the last
+/// ratio running fastest; `false` once every set has been given.
+fn advance(key: &mut [u32; 5], low: &[u32; 5], high: &[u32; 5]) -> bool {
+    for ((value, first), last) in key.iter_mut().zip(low).zip(high).rev() {
+        if *value < *last {
+            *value += 1;
+            return true;
+        }
+        *value = *first;
+    }
+    false
+}
+
+impl Quad<'_> {
+    /// Compares a stored pattern with the observed one and, when its
+    /// separations agree in some order of its stars, verifies it against
+    /// the field. `true` ends the search: a solution, or a spent budget.
+    fn test<C: Stars>(
+        &mut self,
+        stars: [u32; 4],
+        view: &crate::index::PatternView,
+        scene: &Scene<C>,
+        output: &mut LisFit,
+        solve: &mut SolveScratch,
+    ) -> Result<bool, AsteropeError> {
+        let mut places = [0u32; 4];
+        let mut stored = [Vec3::ZERO; 4];
+        for ((place, dir), star) in places.iter_mut().zip(stored.iter_mut()).zip(stars) {
+            let Some(entry) = view.star(star) else {
+                return Ok(false);
+            };
+            *place = entry.catalog_index;
+            *dir = entry.dir;
+        }
+        let [p, q, r, s] = stored;
+        let smallest = [p.dot(q), p.dot(r), p.dot(s), q.dot(r), q.dot(s), r.dot(s)]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        if !(smallest >= self.cos_low && smallest <= self.cos_high) {
+            return Ok(false);
+        }
+        if self.seen.iter().take(self.seen_count).any(|s| *s == stars) {
+            return Ok(false);
+        }
+        if let Some(slot) = self.seen.get_mut(self.seen_count) {
+            *slot = stars;
+            self.seen_count += 1;
+        }
+
+        // From here on the stars are the catalog's own, where it has them
+        // for the epoch and the observer.
+        let mut exact = [Vec3::ZERO; 4];
+        for (dir, place) in exact.iter_mut().zip(places) {
+            let Some(star) = scene.catalog.star(place as usize) else {
+                return Ok(false);
+            };
+            *dir = star.dir;
+        }
+        let six = separations(&exact);
+        let [o0, o1, o2, _] = self.dirs;
+        let observed_handedness = o0.triple(o1, o2);
+        for order in &ORDERS {
+            let mut agree = true;
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    let (Some(oi), Some(oj)) = (order.get(i), order.get(j)) else {
+                        continue;
+                    };
+                    let (Some(seen), Some(known)) =
+                        (edge(&self.separations, i, j), edge(&six, *oi, *oj))
+                    else {
+                        continue;
+                    };
+                    agree &= abs(seen - known) <= self.tolerance;
+                }
+            }
+            if !agree {
+                continue;
+            }
+            let [c0, c1, c2, c3] = order.map(|at| exact.get(at).copied().unwrap_or(Vec3::ZERO));
+            let _ = c3;
+            // A pattern and its mirror image share every separation.
+            let handedness = c0.triple(c1, c2);
+            if abs(observed_handedness) > 1e-12 && handedness * observed_handedness < 0.0 {
+                continue;
+            }
+            let attempts = self
+                .config
+                .prior_pyramids
+                .saturating_add(output.pyramids_tested)
+                .saturating_add(1);
+            if attempts > self.config.max_pyramids {
+                return Ok(true);
+            }
+            output.pyramids_tested += 1;
+            let ordered = order.map(|at| places.get(at).copied().unwrap_or(u32::MAX));
+            if let Some(fit) = scene.verify(self.detections, ordered, attempts, solve)? {
+                output.fit = Some(fit);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn search_pairs<C: Stars>(
     bodies: &[Vec3],
     index: &PairIndex,
     catalog: &C,
