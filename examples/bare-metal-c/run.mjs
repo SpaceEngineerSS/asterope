@@ -88,7 +88,9 @@ if (run.error) {
 }
 process.stdout.write(run.stdout);
 process.stderr.write(run.stderr);
-const equal = [...run.stdout.matchAll(/bits equal: true/g)].length;
+// The firmware writes through SYS_WRITE0, the debug console, which QEMU
+// puts on standard error on some hosts and on standard output on others.
+const equal = [...`${run.stdout}${run.stderr}`.matchAll(/bits equal: true/g)].length;
 if (run.status !== 0 || equal !== frames) {
   console.error(`emulator status ${run.status}, signal ${run.signal}; ${equal} of ${frames} frames with equal bits`);
   process.exit(1);
