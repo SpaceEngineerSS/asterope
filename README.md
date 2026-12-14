@@ -93,6 +93,8 @@ under a TypeScript and React interface. Nothing leaves the browser.
 | Calibration | Focal length, principal point and distortion from several solved frames, with uncertainties |
 | Corrections | Proper motion, stellar aberration, atmospheric refraction for cameras on the ground |
 | Sky and orbit | Low-precision positions of the Sun, the Moon and the planets; a circular orbit with nodal regression, eclipse and exclusion angles; two-line element sets and SGP4 for near-Earth orbits |
+| What crossed the field | Streaks fitted as blurred segments, ends to a fraction of a pixel; star trails, planets and particle tracks told from what moved against the stars; the order of the ends from two frames |
+| Files | FITS images; world coordinates as `TAN` or `ARC` with SIP distortion; CCSDS tracking data messages; IOD observation lines |
 
 `docs/algorithms.md` describes each step and its references.
 `docs/error-budget.md` lists what moves a reported attitude, term by term.
@@ -143,6 +145,10 @@ Every figure below is produced by a test in this repository;
 | Frames built to cost the most | a failed search takes 4 times a successful one and no more memory; detection memory is bounded by a setting (`docs/validation.md`, section 24) |
 | Bits flipped in the index and catalog files, 40 896 single flips | every one refused by a checksum |
 | Against tetra3 on the ESA frames | 8 of 8 agree, median difference 2.4″ |
+| A satellite streak among star trails, planets and particle tracks, 5 000 simulated frames | none of 34 681 star trails, 354 planet trails and 5 776 particle tracks taken for an object; 99.3 % of the objects found; ends to 0.11 px RMS (5.5″), and pixels off on 7 ends of 9 896 where a star lay on the end |
+| Which end of a streak came first, from two frames, 1 000 pairs | 2 980 observations ordered, none wrongly, 6 left open |
+| World coordinates against the camera model, and read by astropy | pixel to sky within 0.05 px up to an 88 degree lens on a 16:9 detector, 0.15 px in the corners of a 4:3 one; sky to pixel to 1e-10 px |
+| A second radial coefficient | found on 40 of 40 simulated frames of a lens that has one and on none of 40 that has not; given to none of 25 real frames, which solve as before |
 
 Where it breaks, one quantity at a time (above 98 % success up to the first
 value, clearly below at the second): read noise 30 / 45 e-, stray light
@@ -182,6 +188,10 @@ line; a narrow nebula field and a 2 degree field do not.
   the boresight.
 - Several heads are joined in the core library only, on simulated frames
   with exact mountings.
+- Streaks were measured in simulated frames only. One frame gives the two
+  ends of a streak and not their order; an end with a star on it is off
+  by pixels and is not flagged; stars below the catalog are not known to
+  the sorting. No orbit was determined from a reported observation.
 - SGP4 propagates near-Earth orbits only; periods of 225 minutes or more
   are refused.
 - Under extreme degradation (2 % hot pixels, PSF sigma above 4 px) occasional
@@ -251,7 +261,7 @@ crates/asterope-core   no_std core: math, catalog, camera, detection, pair
                       two-line elements and SGP4, design; the StarTracker
                       object; simulator and validation suites as features
 crates/asterope-catalog the built-in catalog: 8 870 Hipparcos stars to V 6.5, 213 kB
-crates/asterope-io     no_std FITS reader and writer
+crates/asterope-io     no_std files: FITS, world coordinates, tracking messages, IOD lines
 crates/asterope-ffi    C interface: asterope.h, static and shared library
 crates/asterope-py     Python package (PyO3, NumPy)
 crates/asterope-cli    the asterope command
@@ -278,6 +288,8 @@ entry point and expect error values, never a panic.
 - The pattern table in the workbench and in the search for an unknown
   field of view, and on a real narrow-field frame.
 - A real video and real tracker frames with motion in the test set.
+- Streaks in the workbench, a real frame of a satellite with a known
+  orbit, and an end flagged when a star lies on it.
 - Frames and timing from hardware: a detector, a microcontroller.
 - The deep-space half of SGP4, and heads and orbits in the command line,
   the C and Python interfaces and the workbench.

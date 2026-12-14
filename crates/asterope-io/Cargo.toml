@@ -1,6 +1,6 @@
 [package]
 name = "asterope-io"
-description = "Image container parsing for Asterope (FITS primary HDU)"
+description = "Files around Asterope: FITS images and world coordinates, tracking data messages, IOD observations"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,4 @@ categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+asterope-core.workspace = true

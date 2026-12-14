@@ -123,7 +123,7 @@ export function drawOverlay(
     fy: k.fy,
     cx: k.cx,
     cy: k.cy,
-    distortion: [k.k1, context.distortion[1], context.distortion[2], context.distortion[3], context.distortion[4]],
+    distortion: [k.k1, k.k2 !== 0 ? k.k2 : context.distortion[1], context.distortion[2], context.distortion[3], context.distortion[4]],
     equidistant: k.equidistant,
   };
   ctx.lineWidth = 1;

@@ -31,6 +31,15 @@ usage: asterope <command> [arguments]
       --camera FILE             a camera written by calibrate, instead of --fov and distortion
       --epoch YEAR              apply catalog proper motion (default J2000)
       --json                    machine-readable output
+      --wcs FILE                write FITS world coordinates of the solved frame (TAN or ARC, with
+                                the lens as SIP polynomials); rows as the image file stores them
+      --exposure S              also measure streaks and report what moved against the stars
+      --rate X,Y,Z              body rate in deg/s about the sensor axes, when the camera turned
+      --time UTC                middle of the exposure, YYYY-MM-DDThh:mm:ss[.fff]; places the planets
+      --tdm FILE                the objects as a CCSDS tracking data message (needs --time)
+      --iod FILE                the objects as IOD lines (needs --time); --station N, --object NAME
+
+  rso <image> --exposure S      what crossed the field: solve with an exposure, which it needs
 
   simulate --out FILE           render a sensor frame (.fits, .raw, .png)
       --ra --dec --roll DEG     pointing (Orion, roll 0)
@@ -97,6 +106,7 @@ fn main() -> ExitCode {
     };
     let result = match command.as_str() {
         "solve" => commands::solve(rest),
+        "rso" => commands::rso(rest),
         "simulate" => commands::simulate_frames(rest),
         "build-index" => commands::build_index(rest),
         "catalog" => commands::catalog(rest),

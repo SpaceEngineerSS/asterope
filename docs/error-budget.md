@@ -69,11 +69,28 @@ without stars, 190″ after a minute and 820″ after five.
 | Heads exposing at different times | the body rate times the time between them when not carried; with the rate from the last two attitudes, what that rate is wrong by times the time | heads that are not triggered together | derived; 1.1″ to 2.4″ in one sequence at 0.1°/s and 40 ms, inside the reported sigma, 29 |
 | Trails gathered before detection, 3°/s | 5.8″ median across the boresight, against 3.6″ for the trails kept as they are on the frames those still solve | exposures long against the rate | measured, 31 |
 
+## The position of something that crossed the field
+
+These lines are about the reported ends of a streak, not about the
+attitude.
+
+| Source | Size | When it applies | From |
+|---|---|---|---|
+| Finding an end of the streak | 0.10 to 0.11 px RMS, 5.5″ for the reference camera | magnitude 0 to 3, 30 to 150 px long, simulated | measured, 33 |
+| A star or its trail lying on the end | pixels; up to 14.5 px seen, on 7 ends of 9 896 | not flagged | measured, 33 |
+| The attitude of the frame | the attitude error, with the roll error times the distance from the center | always; the ends are placed with the solver's own attitude | derived; included in what 33 measures |
+| The time of the exposure | the object's rate times the timing error: 1″ per millisecond at 0.3°/s | always | derived |
+| The body rate, while the camera turns | half the exposure times the rate error, at each end | frames that turn | derived |
+| ICRS written as EME2000 | 0.02″ | the tracking message | derived |
+| The magnitude | within 0.04 for 90 % of objects | unsaturated, simulated; the colour of the object is not known | measured, 33 |
+
 ## What 0.2.0 changed
 
-Nothing in the lines above. The detections and attitudes of 0.2.0 are those
-of 0.1.0 bit for bit, in lent memory as on the heap, so every term stands
-as measured.
+Nothing in the lines about the attitude. The detections and attitudes of
+0.2.0 are those of 0.1.0 bit for bit, in lent memory as on the heap, so
+every term stands as measured. A second radial coefficient is fitted to a
+photograph's lens only when the stars ask for it, which no frame of the
+test sets did (`docs/validation.md`, section 37).
 
 One term is new and applies only when bad pixels are replaced before
 detection: a replaced pixel under a star image moves its centroid. With

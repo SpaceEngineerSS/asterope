@@ -2,7 +2,6 @@ import { STAR_NAMES } from '../data/star-names';
 import type { FrameResult } from '../engine/types';
 import type { VideoSample } from '../state/video';
 
-const RAD = 180 / Math.PI;
 const FITS_BLOCK = 2880;
 
 /** Solution, calibration and matched stars as indented JSON. */
@@ -94,62 +93,12 @@ function card(keyword: string, value: string, comment = ''): string {
 }
 
 /**
- * FITS WCS keywords (gnomonic, `TAN`) for the solved frame.
- *
- * Pixel (1, 1) is the top-left pixel and the second axis runs down the
- * image, as the file is stored. With image "up" at position angle `roll`
- * (north through east), sensor x points along `-E cos(roll) + N sin(roll)`
- * and sensor y along `-E sin(roll) - N cos(roll)`, which gives the CD matrix
- * below. Lens distortion is not represented.
+ * FITS world-coordinate keywords of the solved frame, rows counted from the
+ * top as the image is shown. The engine writes them: `TAN` or `ARC` with the
+ * lens as SIP polynomials.
  */
-export function wcsCards(frame: FrameResult): string[] | null {
-  const attitude = frame.solve.attitude;
-  if (!attitude) {
-    return null;
-  }
-  const { fx, fy, cx, cy } = frame.solve.intrinsics;
-  const roll = attitude.pointing.rollDeg / RAD;
-  const number = (value: number) => value.toExponential(12).toUpperCase();
-  return [
-    card('WCSAXES', '2'),
-    card('CTYPE1', "'RA---TAN'", 'gnomonic projection'),
-    card('CTYPE2', "'DEC--TAN'"),
-    card('RADESYS', "'ICRS    '"),
-    card('EQUINOX', '2000.0'),
-    card('CRVAL1', number(attitude.pointing.raDeg), 'deg, boresight RA'),
-    card('CRVAL2', number(attitude.pointing.decDeg), 'deg, boresight Dec'),
-    card('CRPIX1', number(cx + 1), 'principal point, 1-based'),
-    card('CRPIX2', number(cy + 1), 'rows counted from the top'),
-    card('CUNIT1', "'deg     '"),
-    card('CUNIT2', "'deg     '"),
-    card('CD1_1', number((-Math.cos(roll) / fx) * RAD)),
-    card('CD1_2', number((-Math.sin(roll) / fy) * RAD)),
-    card('CD2_1', number((Math.sin(roll) / fx) * RAD)),
-    card('CD2_2', number((-Math.cos(roll) / fy) * RAD)),
-  ];
-}
-
 export function wcsText(frame: FrameResult): string | null {
-  const cards = wcsCards(frame);
-  return cards ? `${cards.map((c) => c.trimEnd()).join('\n')}\nEND\n` : null;
-}
-
-/** RA / Dec (degrees) of a pixel according to a set of TAN WCS values. */
-export function wcsPixelToSky(
-  wcs: { crval: [number, number]; crpix: [number, number]; cd: [number, number, number, number] },
-  x: number,
-  y: number,
-): [number, number] {
-  const du = x + 1 - wcs.crpix[0];
-  const dv = y + 1 - wcs.crpix[1];
-  const xi = (wcs.cd[0] * du + wcs.cd[1] * dv) / RAD;
-  const eta = (wcs.cd[2] * du + wcs.cd[3] * dv) / RAD;
-  const ra0 = wcs.crval[0] / RAD;
-  const dec0 = wcs.crval[1] / RAD;
-  const denominator = Math.cos(dec0) - eta * Math.sin(dec0);
-  const ra = ra0 + Math.atan2(xi, denominator);
-  const dec = Math.atan2(Math.sin(dec0) + eta * Math.cos(dec0), Math.hypot(xi, denominator));
-  return [((ra * RAD) % 360 + 360) % 360, dec * RAD];
+  return frame.wcs?.top ?? null;
 }
 
 /**
@@ -167,19 +116,11 @@ export function frameFits(frame: FrameResult): Uint8Array<ArrayBuffer> {
     card('BZERO', '32768', 'unsigned 16-bit'),
     card('BSCALE', '1'),
   ];
-  // The file stores rows bottom-up, so the WCS written here has its second
-  // axis flipped relative to `wcsCards`.
-  const wcs = wcsCards(frame);
-  if (wcs && frame.solve.attitude) {
-    const { fy, cy } = frame.solve.intrinsics;
-    const roll = frame.solve.attitude.pointing.rollDeg / RAD;
-    const number = (value: number) => value.toExponential(12).toUpperCase();
-    cards.push(
-      ...wcs.filter((c) => !/^(CRPIX2|CD1_2|CD2_2)/.test(c)),
-      card('CRPIX2', number(height - cy), 'rows counted from the bottom'),
-      card('CD1_2', number((Math.sin(roll) / fy) * RAD)),
-      card('CD2_2', number((Math.cos(roll) / fy) * RAD)),
-    );
+  // The file stores rows bottom-up, and so do the keywords written with it.
+  for (const line of frame.wcs?.bottom.split('\n') ?? []) {
+    if (line !== '' && line !== 'END') {
+      cards.push(line.padEnd(80).slice(0, 80));
+    }
   }
   cards.push('END'.padEnd(80));
   const headerBytes = Math.ceil((cards.length * 80) / FITS_BLOCK) * FITS_BLOCK;

@@ -53,6 +53,9 @@ dependencies = [
 [[package]]
 name = "asterope-io"
 version = "0.2.0"
+dependencies = [
+ "asterope-core",
+]
 
 [[package]]
 name = "asterope-py"
@@ -60,6 +63,7 @@ version = "0.2.0"
 dependencies = [
  "asterope-catalog",
  "asterope-core",
+ "asterope-io",
  "numpy",
  "pyo3",
 ]

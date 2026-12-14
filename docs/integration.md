@@ -444,6 +444,85 @@ frame solved, none falsely, and the accuracy did not change
 degree, which is enough to know that a bright unknown object is a planet
 and not enough to use one as a reference.
 
+## Satellites and other things that cross the field
+
+A satellite that crosses the field during the exposure leaves a streak.
+Detection drops it with everything else that is drawn out; with the
+exposure time given, the streaks are measured afterwards and those that
+moved against the stars are reported with the sky positions of their
+ends. This is the `ssa` feature of the core crate: on in the command
+line, the Python module and the C library built with `std`, and off in
+firmware, which is then not a byte larger for it.
+
+```text
+asterope solve frame.fits --fov 14 --exposure 0.1 --time 2026-03-04T05:06:07.250 \
+    --tdm objects.tdm --iod objects.iod --wcs frame.wcs
+```
+
+`asterope rso` is the same command and insists on the exposure.
+`--exposure` is in seconds. `--rate x,y,z` is the body rate in degrees a
+second when the camera turned, without which every star trail would be an
+object. `--time` is the middle of the exposure in UTC; it places the
+planets and the Moon and dates the files. `--json` gains an `rso` list.
+
+```rust
+use asterope_core::detect::{streaks_in, Streak, StreakConfig};
+use asterope_core::rso::{extract, star_positions, zero_point, RsoConfig, RsoScene};
+
+let fix = tracker.update_in(pixels, dt, &mut scratch)?;
+let mut streaks = [Streak::default(); 32];
+let measured = streaks_in(&frame, &tracker.solver().detect, &StreakConfig::default(),
+                          &scratch, &mut streaks)?;
+let mut field = [(0.0, 0.0); 256];
+let stars = star_positions(tracker.catalog(), tracker.camera(), attitude, &mut field)?;
+let scene = RsoScene {
+    camera: tracker.camera(),
+    attitude,                       // of this frame, ICRS to sensor
+    body_rate: Some(fix.body_rate), // None: at rest against the stars
+    exposure: 0.1,
+    time: seconds_on_your_clock,
+    jd_tt: Some(julian_date),       // None leaves the planets out
+    observer_km: position_from_the_earths_center,
+    zero_point: zero_point(scratch.matches(), scratch.detections()),
+    field: &field[..stars],
+};
+let stats = extract(&streaks[..measured.found], &scene, &RsoConfig::default(), &mut objects);
+```
+
+From C, `asterope_tracker_rso` does the same after an update or a solve
+of the same frame. Nothing is allocated in either.
+
+What comes back, and what does not:
+
+- **Two ends, no order.** One frame cannot say which end the object
+  entered by. `ends` and `ends_if_reversed` are both orders (they differ
+  by more than a swap when the camera turns), and `direction_known` is
+  false. `rso::link` with the objects of the frame before sets the order
+  when exactly one streak continues exactly one.
+- **A time for the middle.** The ends are where the object was half an
+  exposure before and after the frame's time. The files written by the
+  command line hold one position per object, the middle of the streak at
+  the middle of the exposure, since that needs no order. An orbit
+  determined from the ends needs the order first.
+- **Accuracy.** An end is found to about a tenth of a pixel in simulated
+  frames, 5.5 arcseconds for the reference camera, and worse by pixels
+  where a star lies on it; the attitude adds its own error, and a timing
+  error of the exposure adds the object's rate times that error
+  (`docs/validation.md`, section 33; `docs/error-budget.md`).
+- **What is left out.** Star trails by the body rate you give, planets
+  and the Moon by their positions, particle tracks by their width, and
+  streaks cut by the edge of the frame. A wrong rate turns trails into
+  objects. Stars that are not in the catalog are not known: two of them
+  close together are reported as an object.
+- **Where from.** The tracking message names the sensor and the IOD line
+  a ground station number. Neither says where a camera in orbit was; that
+  goes with your own ephemeris.
+
+`--wcs` writes the world coordinates of the solved frame as FITS
+keywords, with the lens distortion as SIP polynomials, for any frame and
+with or without `--exposure`. For a FITS input they count rows as the
+file stores them.
+
 ## Narrow fields
 
 The stars a camera needs grow fainter as its field shrinks, and the catalog
@@ -556,6 +635,9 @@ sensor before acting on a single frame.
   mountings drawn from the model it assumes itself.
 - Several heads were joined on simulated frames with exact mountings.
   Nothing was tried with two real cameras.
+- Streaks were measured and sorted in simulated frames. No satellite with
+  a known orbit was observed, and no orbit was determined from what is
+  reported.
 - The lost-in-space statistics are for the reference camera and the
   simulated disturbances. Run the validation for your own camera.
 - There is no radiation analysis and no timing on a processor. The

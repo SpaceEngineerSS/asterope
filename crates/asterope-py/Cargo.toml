@@ -16,6 +16,7 @@ doctest = false
 
 [dependencies]
 asterope-catalog.workspace = true
-asterope-core = { workspace = true, features = ["sim"] }
+asterope-core = { workspace = true, features = ["sim", "ssa"] }
+asterope-io.workspace = true
 numpy = "0.30"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py39"] }

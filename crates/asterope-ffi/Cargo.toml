@@ -15,8 +15,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = ["std"]
-# The allocator and the operating system: `asterope_tracker_new`.
-std = ["asterope-core/alloc"]
+# The allocator and the operating system: `asterope_tracker_new`, and the
+# measurement of streaks, `asterope_tracker_rso`, which firmware that only
+# wants an attitude does not carry.
+std = ["asterope-core/alloc", "asterope-core/ssa"]
 # For firmware: build with `--no-default-features --features
 # bare-metal,panic-halt`. The library is then `no_std` and has no allocator.
 bare-metal = []

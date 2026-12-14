@@ -1071,6 +1071,7 @@ fn encode_solution(solved: &ImageSolution, catalog: &Catalog) -> Vec<f64> {
         set(27, camera.cy);
         set(28, camera.distortion.k1);
         set(29, camera.fov_x() / DEG);
+        set(31, camera.distortion.k2);
         set(32, projection_code(camera.projection));
         let Some(solution) = &solved.lis.solution else {
             return out;
@@ -1135,6 +1136,13 @@ impl Engine {
             cy: param(intrinsics, 3)?,
             distortion: Distortion {
                 k1: param(intrinsics, 4)?,
+                // A seventh value is the second radial coefficient of a
+                // solved camera; without it the configured one stands.
+                k2: intrinsics
+                    .get(6)
+                    .copied()
+                    .filter(|k2| k2.is_finite() && *k2 != 0.0)
+                    .unwrap_or(context.camera.distortion.k2),
                 ..context.camera.distortion
             },
             projection: intrinsics
@@ -1268,6 +1276,44 @@ pub fn pointing_quaternion(ra_deg: f64, dec_deg: f64, roll_deg: f64) -> Vec<f64>
     vec![q.x, q.y, q.z, q.w]
 }
 
+/// FITS world-coordinate keywords, one per line and ended by `END`, of a
+/// camera `[fx, fy, cx, cy, k1, equidistant, k2]` of `width` by `height`
+/// pixels at attitude `q`. Rows are counted from the top unless
+/// `bottom_first`, the order of a FITS file.
+pub fn wcs_text(
+    q: &[f64],
+    intrinsics: &[f64],
+    width: u32,
+    height: u32,
+    bottom_first: bool,
+) -> EngineResult<String> {
+    let attitude = Quat::new(param(q, 0)?, param(q, 1)?, param(q, 2)?, param(q, 3)?)
+        .normalized()
+        .ok_or("quaternion has zero norm")?
+        .to_matrix();
+    let camera = Camera {
+        width,
+        height,
+        fx: param(intrinsics, 0)?,
+        fy: param(intrinsics, 1)?,
+        cx: param(intrinsics, 2)?,
+        cy: param(intrinsics, 3)?,
+        distortion: Distortion {
+            k1: param(intrinsics, 4)?,
+            k2: intrinsics.get(6).copied().unwrap_or(0.0),
+            ..Distortion::NONE
+        },
+        projection: projection_from(param(intrinsics, 5)?),
+    };
+    let wcs = asterope_io::Wcs::new(&camera, &attitude)
+        .ok_or("this lens cannot be written as world coordinates")?;
+    Ok(if bottom_first {
+        wcs.bottom_first(height).text()
+    } else {
+        wcs.text()
+    })
+}
+
 /// `[cross-boresight, roll, total]` error in arcseconds between two quaternions.
 pub fn attitude_error_arcsec(estimate: &[f64], truth: &[f64]) -> EngineResult<Vec<f64>> {
     let quat = |v: &[f64]| -> EngineResult<Quat> {
@@ -1330,7 +1376,19 @@ pub fn parity_digest() -> EngineResult<String> {
     for pixel in engine.frame()? {
         feed(&pixel.to_le_bytes());
     }
-    for value in detected.iter().chain(solution.iter()) {
+    // The second radial coefficient joined the solution in 0.2, in a place
+    // that was empty before. The digest goes on covering the values it was
+    // recorded over, so that place is read as it was.
+    let recorded = solution.iter().enumerate().map(
+        |(place, value)| {
+            if place == 31 {
+                f64::NAN
+            } else {
+                *value
+            }
+        },
+    );
+    for value in detected.iter().copied().chain(recorded) {
         feed(&value.to_bits().to_le_bytes());
     }
     Ok(format!("{hash:016x}"))

@@ -41,6 +41,8 @@ pub mod pipeline;
 pub mod preprocess;
 #[cfg(feature = "alloc")]
 pub mod rng;
+#[cfg(feature = "ssa")]
+pub mod rso;
 pub mod scratch;
 pub mod sgp4;
 #[cfg(feature = "sim")]

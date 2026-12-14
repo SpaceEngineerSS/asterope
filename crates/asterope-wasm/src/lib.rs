@@ -232,6 +232,18 @@ pub fn pointing_quaternion(ra_deg: f64, dec_deg: f64, roll_deg: f64) -> Vec<f64>
     engine::pointing_quaternion(ra_deg, dec_deg, roll_deg)
 }
 
+#[wasm_bindgen(js_name = wcsText)]
+pub fn wcs_text(
+    q: &[f64],
+    intrinsics: &[f64],
+    width: u32,
+    height: u32,
+    bottom_first: bool,
+) -> Result<String, JsError> {
+    engine::wcs_text(q, intrinsics, width, height, bottom_first)
+        .map_err(|error| JsError::new(&error))
+}
+
 #[wasm_bindgen(js_name = attitudeErrorArcsec)]
 pub fn attitude_error_arcsec(estimate: &[f64], truth: &[f64]) -> Result<Vec<f64>, JsError> {
     js(engine::attitude_error_arcsec(estimate, truth))

@@ -176,6 +176,9 @@ pub struct AsteropeTracker {
     /// Made by `asterope_tracker_new`, so `asterope_tracker_free` releases it.
     #[cfg_attr(feature = "bare-metal", allow(dead_code))]
     on_heap: bool,
+    /// Attitude of the latest fix, which places its streaks on the sky.
+    #[cfg(not(feature = "bare-metal"))]
+    last: Option<asterope_core::math::Quat>,
 }
 
 fn fill(fix: &FlightFix) -> AsteropeFix {
@@ -278,6 +281,8 @@ pub unsafe extern "C" fn asterope_tracker_new(
                 scratch: Scratch::growing(),
                 scrub: TableScrub::default(),
                 on_heap: true,
+                #[cfg(not(feature = "bare-metal"))]
+                last: None,
             });
             // SAFETY: `out` was checked for null and is valid per the contract.
             unsafe { *out = Box::into_raw(tracker) };
@@ -520,6 +525,8 @@ pub unsafe extern "C" fn asterope_tracker_init(
             scratch,
             scrub: TableScrub::default(),
             on_heap: false,
+            #[cfg(not(feature = "bare-metal"))]
+            last: None,
         });
         *out = tracker;
     }
@@ -545,6 +552,10 @@ unsafe fn run(
     let (tracker, pixels) = unsafe { (&mut *tracker, slice::from_raw_parts(pixels, pixel_count)) };
     match solve(&mut tracker.inner, pixels, &mut tracker.scratch) {
         Ok(fix) => {
+            #[cfg(not(feature = "bare-metal"))]
+            {
+                tracker.last = fix.attitude();
+            }
             // SAFETY: `out` was checked for null and is valid per the contract.
             unsafe { *out = fill(&fix) };
             AsteropeStatus::Ok
@@ -629,6 +640,173 @@ pub unsafe extern "C" fn asterope_tracker_matches(
         }
     }
     matches.len()
+}
+
+/// Something that moved against the stars during the exposure.
+#[cfg(not(feature = "bare-metal"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AsteropeRso {
+    /// Right ascension and declination of the two ends, degrees, ICRS. The
+    /// earlier end is first when `direction_known` is not zero; one frame
+    /// cannot tell, so from this call it is always zero and the order is
+    /// that in which the ends were measured.
+    pub ra_deg: [f64; 2],
+    pub dec_deg: [f64; 2],
+    /// Where the object was at the middle of the exposure.
+    pub middle_ra_deg: f64,
+    pub middle_dec_deg: f64,
+    /// Rate against the stars, arcseconds per second.
+    pub rate_arcsec_s: f64,
+    /// Magnitude on the scale of the frame's matched stars; NaN when the
+    /// frame gave no scale.
+    pub magnitude: f64,
+    pub snr: f64,
+    /// The two ends in pixels.
+    pub x: [f64; 2],
+    pub y: [f64; 2],
+    pub direction_known: i32,
+}
+
+/// Measures the streaks of the frame the latest update or solve was given
+/// and reports those that moved against the stars: not star trails, not
+/// planets, not particle tracks. Call it right after that update, with the
+/// same pixels. Up to `capacity` objects are written to `out` and their
+/// number, which may be larger, to `found`.
+///
+/// `exposure_s` is the exposure. `rate_deg_s` points to the body rate
+/// about the sensor axes, three values in degrees per second, or is null
+/// for a camera at rest against the stars. `jd_tt` is the Julian date of
+/// the frame, to place the planets and the Moon, or zero to leave them
+/// out. A frame that was not solved has no place on the sky and gives none.
+///
+/// # Safety
+///
+/// `tracker` must be live and not in use by another call, `pixels` must
+/// point to `pixel_count` readable values, `rate_deg_s` must be null or
+/// point to three values, `out` must have room for `capacity` entries or
+/// be null with a capacity of zero, and `found` must be valid.
+#[cfg(not(feature = "bare-metal"))]
+#[no_mangle]
+pub unsafe extern "C" fn asterope_tracker_rso(
+    tracker: *mut AsteropeTracker,
+    pixels: *const u16,
+    pixel_count: usize,
+    exposure_s: f64,
+    rate_deg_s: *const f64,
+    jd_tt: f64,
+    out: *mut AsteropeRso,
+    capacity: usize,
+    found: *mut usize,
+) -> AsteropeStatus {
+    use asterope_core::detect::{streaks_in, Frame, Streak, StreakConfig};
+    use asterope_core::rso::{
+        extract, radec, star_positions, zero_point, RsoConfig, RsoObservation, RsoScene,
+    };
+
+    /// Streaks measured in one frame, and objects kept of them.
+    const MOST: usize = 32;
+    if tracker.is_null() || pixels.is_null() || found.is_null() || (out.is_null() && capacity > 0) {
+        return AsteropeStatus::NullPointer;
+    }
+    // SAFETY: the caller guarantees a live tracker that no other call is
+    // using, and `pixel_count` readable pixels.
+    let (tracker, pixels) = unsafe { (&mut *tracker, slice::from_raw_parts(pixels, pixel_count)) };
+    if exposure_s <= 0.0 || !exposure_s.is_finite() {
+        return AsteropeStatus::InvalidParameter;
+    }
+    let Some(attitude) = tracker.last else {
+        // SAFETY: checked for null above and valid per the contract.
+        unsafe { *found = 0 };
+        return AsteropeStatus::Ok;
+    };
+    let camera = *tracker.inner.camera();
+    let frame = match Frame::new(camera.width, camera.height, pixels) {
+        Ok(frame) => frame,
+        Err(error) => return error.into(),
+    };
+    let mut streaks = [Streak::default(); MOST];
+    let detect = tracker.inner.solver().detect;
+    let measured = match streaks_in(
+        &frame,
+        &detect,
+        &StreakConfig::default(),
+        &tracker.scratch,
+        &mut streaks,
+    ) {
+        Ok(measured) => measured,
+        Err(error) => return error.into(),
+    };
+    let body_rate = if rate_deg_s.is_null() {
+        None
+    } else {
+        // SAFETY: three values per the contract.
+        let rate = unsafe { slice::from_raw_parts(rate_deg_s, 3) };
+        match rate {
+            [x, y, z] => Some(Vec3::new(*x, *y, *z).scale(DEG)),
+            _ => None,
+        }
+    };
+    // The stars of the field, brightest first, to know two trails that ran
+    // together by.
+    let mut field = [(0.0, 0.0); 256];
+    let stars = match star_positions(tracker.inner.catalog(), &camera, attitude, &mut field) {
+        Ok(stars) => stars,
+        Err(error) => return error.into(),
+    };
+    let scene = RsoScene {
+        camera: &camera,
+        attitude,
+        body_rate,
+        exposure: exposure_s,
+        time: 0.0,
+        jd_tt: (jd_tt > 0.0).then_some(jd_tt),
+        observer_km: Vec3::ZERO,
+        zero_point: zero_point(tracker.scratch.matches(), tracker.scratch.detections()),
+        field: field.get(..stars).unwrap_or(&[]),
+    };
+    let blank = RsoObservation {
+        ends: [Vec3::Z; 2],
+        ends_if_reversed: [Vec3::Z; 2],
+        middle: Vec3::Z,
+        direction_known: false,
+        rate: 0.0,
+        mag: None,
+        snr: 0.0,
+        time: 0.0,
+        exposure: 0.0,
+        ends_px: [(0.0, 0.0); 2],
+    };
+    let mut objects = [blank; MOST];
+    let stats = extract(
+        streaks.get(..measured.found).unwrap_or(&[]),
+        &scene,
+        &RsoConfig::default(),
+        &mut objects,
+    );
+    for (slot, object) in objects.iter().take(stats.objects.min(capacity)).enumerate() {
+        let [first, last] = object.ends;
+        let ((ra0, dec0), (ra1, dec1)) = (radec(first), radec(last));
+        let (middle_ra, middle_dec) = radec(object.middle);
+        let [(x0, y0), (x1, y1)] = object.ends_px;
+        let entry = AsteropeRso {
+            ra_deg: [ra0 / DEG, ra1 / DEG],
+            dec_deg: [dec0 / DEG, dec1 / DEG],
+            middle_ra_deg: middle_ra / DEG,
+            middle_dec_deg: middle_dec / DEG,
+            rate_arcsec_s: object.rate / ARCSEC,
+            magnitude: object.mag.unwrap_or(f64::NAN),
+            snr: object.snr,
+            x: [x0, x1],
+            y: [y0, y1],
+            direction_known: i32::from(object.direction_known),
+        };
+        // SAFETY: `slot < capacity`, which the caller guarantees is writable.
+        unsafe { out.add(slot).write(entry) };
+    }
+    // SAFETY: checked for null above and valid per the contract.
+    unsafe { *found = stats.objects + stats.dropped };
+    AsteropeStatus::Ok
 }
 
 /// Forgets the tracked attitude; the next update starts with a search.

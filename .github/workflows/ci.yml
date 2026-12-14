@@ -117,7 +117,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install maturin numpy pytest
+      - run: pip install maturin numpy pytest astropy
       - run: cargo build --release -p asterope-cli
       - run: maturin build --release -m crates/asterope-py/Cargo.toml
       - run: pip install target/wheels/asterope-*.whl

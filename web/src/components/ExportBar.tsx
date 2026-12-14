@@ -59,7 +59,7 @@ export function ExportBar({ frame, name, shareLink }: Props) {
         type="button"
         className="button"
         disabled={!solved}
-        title="FITS WCS keywords (TAN projection) of the solution"
+        title="FITS WCS keywords of the solution, with the lens as SIP polynomials"
         onClick={() => {
           const text = frame ? wcsText(frame) : null;
           if (text) {

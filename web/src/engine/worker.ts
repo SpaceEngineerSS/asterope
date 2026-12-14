@@ -9,6 +9,7 @@ import init, {
   defaultSensor,
   defaultSolver,
   pointingQuaternion,
+  wcsText,
   stressSensor,
   stressValues,
   wahbaValidation,
@@ -47,6 +48,7 @@ import type {
   TrackEvent,
   TrialClass,
   TrialOutcome,
+  WcsText,
 } from './types';
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -170,9 +172,22 @@ async function solveCurrentFrame(
   const k = solve.intrinsics;
   const field = overlayQ
     ? decodeField(
-        active.field(Float64Array.from(overlayQ), Float64Array.of(k.fx, k.fy, k.cx, k.cy, k.k1, k.equidistant ? 1 : 0), FIELD_MAG_LIMIT),
+        active.field(Float64Array.from(overlayQ), Float64Array.of(k.fx, k.fy, k.cx, k.cy, k.k1, k.equidistant ? 1 : 0, k.k2), FIELD_MAG_LIMIT),
       )
     : [];
+
+  const camera_ = Float64Array.of(k.fx, k.fy, k.cx, k.cy, k.k1, k.equidistant ? 1 : 0, k.k2);
+  const keywords = (bottomFirst: boolean) =>
+    wcsText(Float64Array.from(solve.attitude?.q ?? []), camera_, camera.width, camera.height, bottomFirst);
+  let wcs: WcsText | null = null;
+  if (solve.attitude) {
+    try {
+      wcs = { top: keywords(false), bottom: keywords(true) };
+    } catch {
+      // A lens the polynomials cannot follow leaves the frame without keywords.
+      wcs = null;
+    }
+  }
 
   return {
     width: camera.width,
@@ -182,6 +197,7 @@ async function solveCurrentFrame(
     detect,
     solve,
     field,
+    wcs,
     truth: decodeTruth(active.truth()),
     truthPointing: truth?.pointing ?? null,
     truthQ,

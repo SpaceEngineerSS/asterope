@@ -19,6 +19,7 @@ use asterope_ffi::{
     asterope_tracker_enable_gyro, asterope_tracker_gyro, asterope_tracker_update_aided,
     AsteropeAided,
 };
+use asterope_ffi::{asterope_tracker_rso, AsteropeRso};
 
 const SKY: &[u8] = asterope_catalog::HIP65;
 const CATALOG: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
@@ -273,4 +274,95 @@ fn bad_input_is_reported_as_a_status() {
         message.to_str().unwrap(),
         "pixel count does not match the camera"
     );
+}
+
+/// A streak painted across a simulated frame comes back with its ends on
+/// the sky, and the stars of the frame do not.
+#[test]
+fn a_streak_is_reported_with_its_ends() {
+    let sky = Catalog::parse(SKY).unwrap();
+    let camera = Camera::from_fov(1024, 1024, 14.0 * DEG).unwrap();
+    let (status, tracker) = new_tracker(CATALOG, INDEX);
+    assert_eq!(status, AsteropeStatus::Ok);
+    let attitude = Rng::new(11).unit_quat();
+    let mut pixels = simulate(
+        sky.stars(),
+        &attitude.to_matrix(),
+        &camera,
+        &SensorModel::default(),
+        5,
+    )
+    .unwrap()
+    .pixels;
+    // From (300, 420) to (380, 480): 100 pixels long, as wide as a star.
+    let (start, end) = ((300.0f64, 420.0f64), (380.0f64, 480.0f64));
+    let (length, sigma) = (100.0f64, 1.2f64);
+    let (ax, ay) = ((end.0 - start.0) / length, (end.1 - start.1) / length);
+    for y in 400..500usize {
+        for x in 280..400usize {
+            let (dx, dy) = (x as f64 - start.0, y as f64 - start.1);
+            let (along, across) = (dx * ax + dy * ay, dy * ax - dx * ay);
+            // A box blurred along, a Gaussian across.
+            let edge = |d: f64| 1.0 / (1.0 + (-d / (0.6 * sigma)).exp());
+            let value = 400.0
+                * edge(along)
+                * edge(length - along)
+                * (-0.5 * across * across / (sigma * sigma)).exp();
+            let pixel = &mut pixels[y * 1024 + x];
+            *pixel = pixel.saturating_add(value as u16);
+        }
+    }
+    let blank = AsteropeRso {
+        ra_deg: [0.0; 2],
+        dec_deg: [0.0; 2],
+        middle_ra_deg: 0.0,
+        middle_dec_deg: 0.0,
+        rate_arcsec_s: 0.0,
+        magnitude: 0.0,
+        snr: 0.0,
+        x: [0.0; 2],
+        y: [0.0; 2],
+        direction_known: 0,
+    };
+    let mut objects = [blank; 4];
+    let mut found = 0usize;
+    let mut fix = empty_fix();
+    unsafe {
+        let status = asterope_tracker_update(tracker, pixels.as_ptr(), pixels.len(), 0.0, &mut fix);
+        assert_eq!(status, AsteropeStatus::Ok);
+        assert_eq!(fix.solved, 1);
+        let status = asterope_tracker_rso(
+            tracker,
+            pixels.as_ptr(),
+            pixels.len(),
+            0.1,
+            ptr::null(),
+            2_460_400.5,
+            objects.as_mut_ptr(),
+            objects.len(),
+            &mut found,
+        );
+        assert_eq!(status, AsteropeStatus::Ok);
+        asterope_tracker_free(tracker);
+    }
+    assert_eq!(found, 1);
+    let object = objects[0];
+    let near = |x: f64, y: f64, to: (f64, f64)| (x - to.0).hypot(y - to.1) < 1.0;
+    let straight = near(object.x[0], object.y[0], start) && near(object.x[1], object.y[1], end);
+    let crossed = near(object.x[0], object.y[0], end) && near(object.x[1], object.y[1], start);
+    assert!(straight || crossed, "{object:?}");
+    assert_eq!(object.direction_known, 0);
+    assert!(object.magnitude.is_finite() && object.snr > 10.0);
+    // 100 pixels of 49 arcseconds in a tenth of a second.
+    let expected = 100.0 * camera.pixel_scale() / (DEG / 3600.0) / 0.1;
+    assert!((object.rate_arcsec_s / expected - 1.0).abs() < 0.02);
+    // The ends on the sky are where the camera model puts those pixels.
+    let truth = attitude
+        .to_matrix()
+        .transpose()
+        .mul_vec(camera.unproject(object.x[0], object.y[0]));
+    let dec = truth.z.asin() / DEG;
+    let ra = truth.y.atan2(truth.x).to_degrees().rem_euclid(360.0);
+    assert!((object.dec_deg[0] - dec).abs() < 0.01);
+    assert!((object.ra_deg[0] - ra).abs() * dec.to_radians().cos() < 0.01);
 }

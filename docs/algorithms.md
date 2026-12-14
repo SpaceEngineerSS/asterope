@@ -447,6 +447,20 @@ Three further steps were needed before real wide cameras solved
   the center, so `k1` is also stepped directly, 0.02 at a time, keeping
   the value that matches the most stars.
 
+### A second radial coefficient
+
+After `k1` is settled, `k1` and `k2` are fitted together with the focal
+length, and the result is kept only if all of this holds: at least 24
+matched stars, some of them at 0.6 of the corner radius or beyond; the
+Bayesian information criterion falls by at least 10 (the squared residual
+has to pay for the parameter: `n ln(RSS2 / RSS3) - ln n >= 10` over
+the `n` equations); the
+radial law `r (1 + k1 r^2 + k2 r^4)` rises all the way to the corner;
+and associating the stars again with the new camera keeps every match
+with a smaller residual. In any other case the camera is the one found
+with `k1` alone, to the bit. On the real wide cameras this never fires
+(`docs/validation.md`, section 37).
+
 ## Tracking (`track.rs`)
 
 Once an attitude is known, the next frame is solved without a pattern
@@ -595,6 +609,89 @@ widths beyond its measured length. A hard-edged window weighs every part of
 the trail the same, so the result is the middle of the trail: where the
 star stood at the middle of the exposure, which is the instant the frame's
 attitude refers to.
+
+## Streaks (`detect/streaks.rs`)
+
+Behind the feature `ssa`. Detection throws away what is drawn out;
+`streaks_in` goes over the blobs it left in the working memory a second
+time and measures the long ones: at least 8 pixels from end to end,
+three times as long as wide, with a peak of 5 sigma. Detection itself
+is untouched, and firmware built without the feature does not carry
+the code.
+
+A streak is modelled as a straight segment blurred by the star image:
+across it a Gaussian of width `sigma`, along it a box of the segment's
+length convolved with the same Gaussian,
+
+    I(a, c) = F / L * 1/2 [erf((a + L/2) / (sqrt 2 sigma)) - erf((a - L/2) / (sqrt 2 sigma))]
+              * exp(-c^2 / (2 sigma^2)) / (sqrt(2 pi) sigma),
+
+with `a` along and `c` across. Its six numbers (middle, direction,
+length, width, flux) are fitted to the pixels of a band four widths
+around the lit footprint by Gauss-Newton, with a numerical Jacobian and
+a step halved until the misfit falls; the six normal equations are
+solved in place and nothing is allocated. The lit footprint alone stops
+short of the ends, where the light falls below the threshold; the fit
+does not. The fit is run twice: the second time without the pixels that
+lie more than four times the scatter from the first, so that a star or a
+particle hit lying on the streak does not pull it.
+
+A streak whose fitted width is below what a star image can have (a
+variance of 0.3 square pixels across, the pixel's own twelfth included)
+is a particle track. The lit footprint is judged first and the fitted
+width after it, because a track that crosses pixel corners has a
+footprint wider than itself. A fit that leaves its blob, or comes out
+three times wider than the footprint, is dropped and the footprint's
+ends are reported, marked as not fitted. A streak that reaches the edge
+of the frame is marked as cut and not fitted.
+
+## What moved against the stars (`rso.rs`)
+
+Behind the same feature. With the attitude of the frame, every streak
+is one of five things (`RsoScene::classify`):
+
+- a **particle track**, by its width;
+- **cut by the edge**;
+- a **star**: its end-to-end vector is the one the body rate gives a
+  star at that place, `-(w x b) T` projected, within 1.5 pixels and a
+  tenth of its length, in either direction. At rest that vector is zero
+  and no long streak is a star by this test;
+- a **planet**: a star by that test within 8 pixels and half its length
+  of where `solar.rs` puts a planet or the Moon;
+- otherwise an **object**.
+
+Two more tests use the catalog stars of the field
+(`rso::star_positions`), because the first one fails on what is not one
+clean trail. If each end of the streak lies on the trail of some catalog
+star (within the tolerance and two widths of the star image), it is two
+stars standing close, or two trails run into one. If the streak touches
+one star's trail and both its ends lie within 1.5 pixels and two widths
+of the line of that trail, it is that star's trail measured too long or
+in part, which happens to faint ones. Both tests can take a real object
+for a star: one that begins and ends on star trails, or runs along one.
+With 70 catalog stars in a 14 degree field that is a few objects in a
+thousand in frames that turn (`docs/validation.md`, section 33).
+
+An object is reported with the sky directions of its two ends in both
+orders, since one frame does not say which came first. While the camera
+turns, each end is taken with the attitude half an exposure before or
+after the middle, so the two orders are different directions and not
+only swapped. The rate is the angle between the ends over the exposure.
+The magnitude comes from the frame's own matched stars: the median of
+`m + 2.5 log10(flux)` over them is the magnitude of one digital number,
+and the streak's fitted flux is all its light, so no correction for
+trailing is applied.
+
+`link` takes the objects of two frames and settles the order. An
+earlier streak, taken in one order, is carried along its own great
+circle at its own rate over the time between the exposures; a later
+streak continues it if its entering end lies within three pixels and a
+tenth of the way travelled from that point, goes the same way round the
+circle, and has a rate within a fifth and a magnitude within 1.5. All
+four combinations of orders are tried against every earlier streak.
+Exactly one fit, with no other later streak fitting the same earlier
+one, sets both in order and marks the direction known; none or several
+leave them as they were.
 
 ## Gathering trails before detection (`streak.rs`)
 
@@ -843,6 +940,29 @@ from the mean sidereal time (Meeus, eq. 12.4) without precession since
 J2000 or nutation, which is 0.4 degrees of zenith in 2026 and changes the
 refraction by 5 arcseconds at 15 degrees of altitude.
 
+## World coordinates and observation files (`asterope-io`)
+
+`Wcs::new` turns a camera and an attitude into FITS keywords. The
+reference pixel is the principal point and the reference value the
+boresight. The CD matrix is the sensor axes dotted with east and north
+there, over the focal lengths. A perspective lens is `TAN` and an
+equidistant one `ARC`, each exactly. The Brown-Conrady terms become SIP
+polynomials: they map ideal to distorted coordinates, which is the
+direction of SIP's reverse polynomials `AP`, `BP`, so those are the lens
+model term for term (order 3, or 5 with `k2`). The forward ones `A`, `B`
+are fitted by least squares on a grid of Chebyshev points over the
+detector, raising the order until the fit is within 0.01 pixels or the
+ninth order is reached. `bottom_first` gives the keywords for rows
+stored bottom first, as a FITS file has them.
+
+`Tdm` writes and reads CCSDS tracking data messages in keyword-value
+notation, of right ascension and declination in EME2000 and UTC only.
+Positions go in as the solver has them, in the ICRS; the two frames
+differ by 0.02 arcseconds, far below what an end of a streak is measured
+to. `IodObservation` writes the 80-column IOD line with the angle in its
+finest form (0.001 minutes of time, 0.0001 degrees) and reads the four
+right ascension and declination forms.
+
 ## References
 - D. Mortari, M. A. Samaan, C. Bruccoleri, J. L. Junkins, "The Pyramid Star
   Identification Technique", *Navigation* 51(3), 2004.
@@ -878,6 +998,15 @@ refraction by 5 arcseconds at 15 degrees of altitude.
 - ESA, *The Hipparcos and Tycho Catalogues*, ESA SP-1200, 1997.
 - D. A. Vallado, *Fundamentals of Astrodynamics and Applications*, 4th
   edition, Microcosm Press, 2013.
+- D. L. Shupe et al., "The SIP Convention for Representing Distortion in
+  FITS Image Headers", *ASP Conference Series* 347, 2005.
+- M. R. Calabretta, E. W. Greisen, "Representations of celestial
+  coordinates in FITS", *Astronomy and Astrophysics* 395, 2002.
+- CCSDS 503.0-B-2, *Tracking Data Message*, Blue Book, 2020.
+- G. D. Lewis, "Interactive Orbit Determination: observation format",
+  version 0, 1998, with the clarifications of 2002 (satobs.org).
+- G. Schwarz, "Estimating the Dimension of a Model", *Annals of
+  Statistics* 6(2), 1978.
 - F. R. Hoots, R. L. Roehrich, "Models for Propagation of NORAD Element
   Sets", Spacetrack Report No. 3, 1980.
 - D. A. Vallado, P. Crawford, R. Hujsak, T. S. Kelso, "Revisiting

@@ -19,11 +19,16 @@ sim = ["alloc"]
 # interpreter Miri, which does not know those instructions, needs it.
 soft-float = ["libm/force-soft-floats"]
 validation = ["sim"]
+# Streaks measured instead of rejected, and resident space objects told
+# from stars (`detect::streaks_in`, `rso`). Off by default and in the
+# embedded builds: a star tracker that only wants its attitude carries
+# none of it.
+ssa = []
 
 [dependencies]
 libm.workspace = true
 
 [dev-dependencies]
 asterope-catalog = { path = "../asterope-catalog" }
-asterope-core = { path = ".", features = ["validation"] }
+asterope-core = { path = ".", features = ["validation", "ssa"] }
 nalgebra = "0.33"

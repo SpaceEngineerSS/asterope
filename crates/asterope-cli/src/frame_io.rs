@@ -18,7 +18,7 @@ pub struct Image {
     pub photograph: bool,
 }
 
-fn extension(path: &Path) -> String {
+pub(crate) fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")

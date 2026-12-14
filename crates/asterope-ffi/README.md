@@ -20,5 +20,7 @@ builds the library `no_std` and without an allocator. Firmware defines
 with `asterope_tracker_init` in a buffer of its own, of the size
 `asterope_tracker_size` reports; the catalog and the index are read where
 they are. Leave `panic-halt` out when the firmware has a panic handler of
-its own. A complete image for a Cortex-M7 is in
+its own. `asterope_tracker_rso`, which measures the streaks of a solved
+frame and reports what moved against the stars, is in the build with
+`std` only. A complete image for a Cortex-M7 is in
 [`examples/bare-metal-c`](https://github.com/SpaceEngineerSS/asterope/tree/main/examples/bare-metal-c).

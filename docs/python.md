@@ -51,6 +51,44 @@ file; the Hipparcos stars to V 6.5 are built in), `stars_per_field`,
 makes one from the files `asterope build-index` writes, and gives the same
 attitude as the command line for the same frame, which a test checks.
 
+## Things that crossed the field
+
+```python
+fix = tracker.solve(frame, exposure=0.1)          # seconds
+for rso in fix.rso:
+    print(rso.ends_deg)       # ((ra, dec), (ra, dec)); either may be the first
+    print(rso.middle_deg, rso.rate_arcsec_s, rso.magnitude, rso.snr)
+    print(rso.ends_px)
+```
+
+With `exposure` the streaks of the frame are measured and `fix.rso` lists
+those that moved against the stars; without it the list is empty and
+nothing is measured. `rate_deg_s=(x, y, z)` is the body rate when the
+camera turned, and `jd_tt=` the Julian date, which places the planets and
+the Moon so that their trails are not reported. `update` takes the same
+arguments. `direction_known` is false: one frame does not say which end
+came first, and the function that settles it from two frames is in the
+Rust crate only.
+
+```python
+text = asterope.write_tdm(
+    [("OBJECT 1", [("2026-03-04T05:06:07.250", ra_deg, dec_deg, magnitude)])],
+    created="2026-03-04T06:00:00", sensor="CAMERA 1")
+tracks = asterope.read_tdm(text)
+```
+
+writes and reads a CCSDS tracking data message of right ascension and
+declination, and
+
+```python
+header = asterope.wcs_header(1024, 1024, 14.0, fix.quaternion, k1=-0.05)
+x, y = asterope.project(1024, 1024, 14.0, fix.quaternion, ra_deg, dec_deg, k1=-0.05)
+```
+
+give the FITS world-coordinate keywords of a solution (`bottom_first=True`
+for the rows of a FITS file) and the pixel the camera model itself puts a
+sky position at. The tests compare the two through astropy.
+
 ## A sequence
 
 ```python
@@ -117,4 +155,5 @@ at most (`docs/validation.md`, Real cameras).
 ## What is not here
 
 The camera design calculations, the orbit model and the validation suites
-are in the Rust crate and the command line only.
+are in the Rust crate and the command line only. So are IOD lines, and
+the pairing of streaks over two frames.

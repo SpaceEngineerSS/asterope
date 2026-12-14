@@ -59,6 +59,19 @@ emulated Cortex-M7.
 - `asterope_core::parity` holds the computations whose bits are recorded
   under `data/parity/`; the two new digests agree natively, in
   WebAssembly and on the emulated Cortex-M7.
+- Feature `ssa`, off by default and not in firmware: `detect::streaks_in`
+  measures the long blobs detection drops, each fitted as a segment
+  blurred by the star image, and `rso::extract` tells star trails,
+  planets and particle tracks from what moved against the stars, which
+  it reports with the sky positions of its two ends, a rate and a
+  magnitude. `rso::link` settles which end came first from two frames.
+  In five runs of 1 000 simulated frames no star trail, planet or
+  particle track was taken for an object and 99.3 % of the objects were
+  found, their ends to 0.11 pixels RMS apart from seven that a star lay
+  on.
+- A second radial coefficient is fitted with the field of view when the
+  stars ask for it by an information criterion. No frame of the test sets
+  does, and they solve to the same values as before.
 - `Fit` and `Solution` carry the whole covariance of the attitude
   (`covariance`), and a detection the extent of its trail
   (`BlobShape::trail`).
@@ -84,6 +97,24 @@ emulated Cortex-M7.
   it to a file.
 - `examples/emulated` also runs without an allocator (`node run.mjs
   --lent`) and counts the parts of a frame (`--stages`).
+- `asterope-io` writes and reads CCSDS tracking data messages (`Tdm`) and
+  IOD observation lines (`IodObservation`), and writes the world
+  coordinates of a solution as FITS keywords (`Wcs`): `TAN` or `ARC` with
+  the lens distortion as SIP polynomials, checked against astropy. The
+  workbench exports its keywords through this code; they now carry the
+  distortion, and an equidistant lens is written as `ARC`.
+- `asterope solve --exposure S`, or `asterope rso`, reports what crossed
+  the field, with
+  `--rate`, `--time`, `--tdm FILE`, `--iod FILE`; `--wcs FILE` writes the
+  world coordinates of any solved frame. `--json` gains `k2` and, with an
+  exposure, `rso`.
+- C interface: `asterope_tracker_rso` and `AsteropeRso` (not in the
+  bare-metal build). Python: `Fix.rso`, `write_tdm`, `read_tdm`,
+  `wcs_header`, `project`.
+- `scripts/fetch-real-frames.mjs` fetches 23 meteor-camera frames and 2
+  star tracker frames with their checksums, and
+  `crates/asterope-cli/tests/real_frames.rs` solves them against the
+  values on record when they are there.
 - Tests: the two real frames that ship with the workbench are solved blind
   on every run and compared with the values on record; the C interface runs
   under Miri; every command in the documentation is run.
@@ -108,6 +139,12 @@ emulated Cortex-M7.
   The `Stars` trait has a method `records_crc`.
 - `asterope_tracker_free` leaves alone a tracker made by
   `asterope_tracker_init`.
+- `asterope-io` depends on `asterope-core`.
+- `asterope compare-ecsv` prints `k2` after `k1`.
+- Web engine: `Intrinsics` has `k2` and `FrameResult` has `wcs`; the
+  exported keywords put a string value at column 11, as FITS fixed format
+  has it, and `wcsCards` and `wcsPixelToSky` are gone from
+  `web/src/lib/export.ts`.
 
 ## 0.1.0 (2026-11-24)
 

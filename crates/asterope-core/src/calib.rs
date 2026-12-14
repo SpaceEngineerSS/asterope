@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::error::AsteropeError;
 use crate::index::PairIndex;
 use crate::lis::{solve_from_prior, LisOutput, Solution};
-use crate::math::{abs, ceil, ln, solve_linear, tan, DEG};
+use crate::math::{abs, ceil, hypot, ln, solve_linear, tan, DEG};
 use crate::pipeline::{
     detection_vectors, identify_detections, SolverConfig, MAX_PYRAMIDS_PER_FRAME,
 };
@@ -148,6 +148,143 @@ fn fit_focal_and_k1(
     })
 }
 
+/// Fewest matched stars a second radial coefficient is fitted to.
+const K2_MIN_MATCHES: usize = 24;
+/// The matched stars must reach this fraction of the way from the
+/// principal point to the farthest corner for `k2` to be told from `k1`.
+const K2_MIN_REACH: f64 = 0.6;
+/// How far the Bayesian information criterion must fall for the third
+/// parameter to be kept: "very strong" evidence on the usual scale.
+const K2_MIN_BIC_GAIN: f64 = 10.0;
+
+/// Focal length, `k1` and `k2` from the matched stars by least squares:
+/// the model of [`fit_focal_and_k1`] with the column `x r^4`. The camera
+/// is returned only when the stars cover the field, the criterion prefers
+/// three parameters to two by a wide margin, and the result is a usable
+/// lens; otherwise `None`, and the caller keeps what it had.
+///
+/// With `n` equations, `p` parameters and a sum of squared residuals
+/// `RSS`, the criterion is `n ln(RSS / n) + p ln n`: a third parameter
+/// always lowers the residual, and has to lower it by more than its own
+/// cost.
+fn fit_focal_k1_k2(
+    detections: &[Detection],
+    camera: &Camera,
+    catalog: &Catalog,
+    solution: &Solution,
+) -> Option<Camera> {
+    if solution.matches.len() < K2_MIN_MATCHES {
+        return None;
+    }
+    let corner = hypot(
+        (camera.cx).max(f64::from(camera.width) - camera.cx),
+        (camera.cy).max(f64::from(camera.height) - camera.cy),
+    );
+    let mut normal = [[0.0f64; 3]; 3];
+    let mut right = [0.0f64; 3];
+    let (mut squares, mut equations, mut reach) = (0.0, 0.0, 0.0f64);
+    for m in &solution.matches {
+        let detection = detections.get(m.detection as usize)?;
+        let star = catalog.stars().get(m.catalog_index as usize)?;
+        let body = solution.attitude.mul_vec(star.dir);
+        let Some((x, y)) = camera.ideal(body) else {
+            continue;
+        };
+        let r2 = x * x + y * y;
+        reach = reach.max(hypot(detection.x - camera.cx, detection.y - camera.cy));
+        for (a, target) in [(x, detection.x - camera.cx), (y, detection.y - camera.cy)] {
+            let columns = [a, a * r2, a * r2 * r2];
+            for (row, (left, sum)) in normal.iter_mut().zip(columns.iter().zip(right.iter_mut())) {
+                *sum += left * target;
+                for (cell, other) in row.iter_mut().zip(columns.iter()) {
+                    *cell += left * other;
+                }
+            }
+            squares += target * target;
+            equations += 1.0;
+        }
+    }
+    if !(reach >= K2_MIN_REACH * corner) {
+        return None;
+    }
+    let [[s_aa, s_ab, _], [_, s_bb, _], _] = normal;
+    let [s_au, s_bu, _] = right;
+    let two = solve_linear([[s_aa, s_ab], [s_ab, s_bb]], [s_au, s_bu])?;
+    let three = solve_linear(normal, right)?;
+    // The residual of a least-squares solution `x` is `t.t - x.(A^T t)`.
+    let rss_two = squares
+        - two
+            .iter()
+            .zip([s_au, s_bu])
+            .map(|(x, r)| x * r)
+            .sum::<f64>();
+    let rss_three = squares - three.iter().zip(right).map(|(x, r)| x * r).sum::<f64>();
+    if !(rss_two > 0.0) || !(rss_three > 0.0) || !(equations > 3.0) {
+        return None;
+    }
+    let criterion =
+        |rss: f64, parameters: f64| equations * ln(rss / equations) + parameters * ln(equations);
+    if !(criterion(rss_two, 2.0) - criterion(rss_three, 3.0) >= K2_MIN_BIC_GAIN) {
+        return None;
+    }
+    let [focal, g1, g2] = three;
+    let (k1, k2) = (g1 / focal, g2 / focal);
+    if !(focal > 0.0) || !focal.is_finite() || !(abs(k1) < 2.0) || !(abs(k2) < 2.0) {
+        return None;
+    }
+    // The radial law must still grow out to the corner, or two places on
+    // the sky would fall on one pixel.
+    let edge = camera
+        .ideal(camera.unproject(0.0, 0.0))
+        .map_or(1.0, |(x, y)| x * x + y * y);
+    let grows = (1..=8).all(|step| {
+        let r2 = edge * f64::from(step) / 8.0;
+        1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r2 * r2 > 0.0
+    });
+    grows.then_some(Camera {
+        fx: focal,
+        fy: focal,
+        distortion: Distortion {
+            k1,
+            k2,
+            ..Distortion::NONE
+        },
+        ..*camera
+    })
+}
+
+/// Lets a second radial coefficient in where the stars ask for one.
+/// Nothing is changed unless the three-parameter lens also keeps every
+/// matched star and lowers the residual of the attitude fit.
+fn add_second_coefficient(
+    detections: &[Detection],
+    catalog: &Catalog,
+    config: &SolverConfig,
+    best_camera: &mut Camera,
+    best: &mut LisOutput,
+    pyramids: u32,
+) -> bool {
+    let mut improved = false;
+    for _ in 0..4 {
+        let Some(solution) = best.solution.clone() else {
+            break;
+        };
+        let Some(camera) = fit_focal_k1_k2(detections, best_camera, catalog, &solution) else {
+            break;
+        };
+        let Some(next) = follow(detections, catalog, config, &camera, &solution, pyramids) else {
+            break;
+        };
+        if next.matches.len() < solution.matches.len() || !(next.rms_arcsec < solution.rms_arcsec) {
+            break;
+        }
+        *best_camera = camera;
+        best.solution = Some(next);
+        improved = true;
+    }
+    improved
+}
+
 fn is_better(candidate: &Solution, best: &Solution) -> bool {
     candidate.matches.len() > best.matches.len()
         || (candidate.matches.len() == best.matches.len() && candidate.rms_arcsec < best.rms_arcsec)
@@ -227,6 +364,16 @@ fn refine(
         }
     }
     if sweep_distortion(
+        detections,
+        catalog,
+        config,
+        &mut best_camera,
+        &mut best,
+        pyramids,
+    ) {
+        refined = true;
+    }
+    if add_second_coefficient(
         detections,
         catalog,
         config,

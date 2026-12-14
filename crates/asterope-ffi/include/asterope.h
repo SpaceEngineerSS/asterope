@@ -95,6 +95,31 @@ typedef struct AsteropeMatch {
   double residual_arcsec;
 } AsteropeMatch;
 
+#if !defined(ASTEROPE_BARE_METAL)
+// Something that moved against the stars during the exposure.
+typedef struct AsteropeRso {
+  // Right ascension and declination of the two ends, degrees, ICRS. The
+  // earlier end is first when `direction_known` is not zero; one frame
+  // cannot tell, so from this call it is always zero and the order is
+  // that in which the ends were measured.
+  double ra_deg[2];
+  double dec_deg[2];
+  // Where the object was at the middle of the exposure.
+  double middle_ra_deg;
+  double middle_dec_deg;
+  // Rate against the stars, arcseconds per second.
+  double rate_arcsec_s;
+  // Magnitude on the scale of the frame's matched stars; NaN when the
+  // frame gave no scale.
+  double magnitude;
+  double snr;
+  // The two ends in pixels.
+  double x[2];
+  double y[2];
+  int32_t direction_known;
+} AsteropeRso;
+#endif
+
 // The filtered attitude that goes with a fix from `asterope_tracker_update_aided`.
 typedef struct AsteropeAided {
   // 1 once a star fix has started the filter, 0 before.
@@ -224,6 +249,36 @@ enum AsteropeStatus asterope_tracker_solve(struct AsteropeTracker *tracker,
 size_t asterope_tracker_matches(const struct AsteropeTracker *tracker,
                                 struct AsteropeMatch *out,
                                 size_t capacity);
+
+#if !defined(ASTEROPE_BARE_METAL)
+// Measures the streaks of the frame the latest update or solve was given
+// and reports those that moved against the stars: not star trails, not
+// planets, not particle tracks. Call it right after that update, with the
+// same pixels. Up to `capacity` objects are written to `out` and their
+// number, which may be larger, to `found`.
+//
+// `exposure_s` is the exposure. `rate_deg_s` points to the body rate
+// about the sensor axes, three values in degrees per second, or is null
+// for a camera at rest against the stars. `jd_tt` is the Julian date of
+// the frame, to place the planets and the Moon, or zero to leave them
+// out. A frame that was not solved has no place on the sky and gives none.
+//
+// # Safety
+//
+// `tracker` must be live and not in use by another call, `pixels` must
+// point to `pixel_count` readable values, `rate_deg_s` must be null or
+// point to three values, `out` must have room for `capacity` entries or
+// be null with a capacity of zero, and `found` must be valid.
+enum AsteropeStatus asterope_tracker_rso(struct AsteropeTracker *tracker,
+                                         const uint16_t *pixels,
+                                         size_t pixel_count,
+                                         double exposure_s,
+                                         const double *rate_deg_s,
+                                         double jd_tt,
+                                         struct AsteropeRso *out,
+                                         size_t capacity,
+                                         size_t *found);
+#endif
 
 // Forgets the tracked attitude; the next update starts with a search.
 //

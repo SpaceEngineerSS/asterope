@@ -163,6 +163,8 @@ export interface Intrinsics {
   cx: number;
   cy: number;
   k1: number;
+  /** Second radial coefficient; zero unless the stars asked for one. */
+  k2: number;
   fovXDeg: number;
   /** The lens maps the angle from the axis, not its tangent, to distance. */
   equidistant: boolean;
@@ -236,6 +238,14 @@ export interface StackInfo {
   scale: number;
 }
 
+/** FITS keywords, one per line and ended by `END`. */
+export interface WcsText {
+  /** For an image whose rows are counted from the top, as it is shown. */
+  top: string;
+  /** For the rows of a FITS file, bottom row first. */
+  bottom: string;
+}
+
 export interface FrameResult {
   width: number;
   height: number;
@@ -245,6 +255,8 @@ export interface FrameResult {
   solve: SolveResult;
   /** Catalog stars predicted inside the frame for the solved (or true) attitude. */
   field: FieldStar[];
+  /** World-coordinate keywords of the solution, as the engine writes them. */
+  wcs: WcsText | null;
   truth: TruthStar[];
   truthPointing: Pointing | null;
   truthQ: Quaternion | null;

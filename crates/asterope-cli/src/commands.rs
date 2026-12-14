@@ -16,14 +16,20 @@ use asterope_core::calibrate::{
 };
 use asterope_core::camera::{Camera, Distortion, Projection};
 use asterope_core::catalog::{Catalog, Designation};
-use asterope_core::detect::{detect, Frame};
+use asterope_core::detect::{detect, detect_in, streaks_in, Frame, Streak, StreakConfig};
 use asterope_core::flight::{Fix, StarTracker};
 use asterope_core::index::{Index, IndexConfig, PairIndex, PatternConfig, PatternIndex};
 use asterope_core::lis::Solution;
 use asterope_core::math::{Quat, Vec3, ARCSEC, DEG};
 use asterope_core::pipeline::SolverConfig;
+use asterope_core::rso::{
+    extract, radec, star_positions, zero_point, RsoConfig, RsoObservation, RsoScene,
+};
+use asterope_core::scratch::Scratch;
 use asterope_core::sim::{simulate, SensorModel};
 use asterope_core::track::{propagate, TrackEvent};
+
+use asterope_io::{AngleObservation, IodObservation, Tdm, TdmSegment, UtcTime, Wcs};
 
 use crate::args::Args;
 use crate::frame_io::{self, Image};
@@ -252,7 +258,7 @@ fn report(solved: &Solved, elapsed_ms: f64, json: bool) -> String {
         let _ = writeln!(
             out,
             "{{\"solved\":true,\"q\":[{:.12},{:.12},{:.12},{:.12}],\"ra_deg\":{:.6},\"dec_deg\":{:.6},\"roll_deg\":{:.6},\
-             \"fov_x_deg\":{fov:.4},\"equidistant\":{},\"k1\":{:.6},\"rms_arcsec\":{:.3},\"matches\":{},\"detections\":{},\
+             \"fov_x_deg\":{fov:.4},\"equidistant\":{},\"k1\":{:.6},\"k2\":{:.6},\"rms_arcsec\":{:.3},\"matches\":{},\"detections\":{},\
              \"chance_probability\":{:.3e},\"elapsed_ms\":{elapsed_ms:.2},\"stars\":[{}]}}",
             s.q.x,
             s.q.y,
@@ -263,6 +269,7 @@ fn report(solved: &Solved, elapsed_ms: f64, json: bool) -> String {
             p.roll / DEG,
             solved.camera.projection == Projection::Equidistant,
             solved.camera.distortion.k1,
+            solved.camera.distortion.k2,
             s.rms_arcsec,
             s.matches.len(),
             solved.detections,
@@ -298,9 +305,14 @@ fn report(solved: &Solved, elapsed_ms: f64, json: bool) -> String {
         "q (ICRS -> sensor, scalar last)  {:+.9} {:+.9} {:+.9} {:+.9}",
         s.q.x, s.q.y, s.q.z, s.q.w
     );
+    // A second radial coefficient is fitted only where the stars ask for it.
+    let second = match solved.camera.distortion.k2 {
+        k2 if k2 != 0.0 => format!("  k2 {k2:+.4}"),
+        _ => String::new(),
+    };
     let _ = writeln!(
         out,
-        "field of view {fov:.3} deg  k1 {:+.4}{lens}  residual RMS {:.2}\"  chance match {:.1e}",
+        "field of view {fov:.3} deg  k1 {:+.4}{second}{lens}  residual RMS {:.2}\"  chance match {:.1e}",
         solved.camera.distortion.k1, s.rms_arcsec, s.chance_probability
     );
     if let Some(sigma) = s.sigma {
@@ -328,6 +340,14 @@ fn report(solved: &Solved, elapsed_ms: f64, json: bool) -> String {
 }
 
 /// `asterope solve <image> [--fov DEG] [--index FILE --catalog FILE] ...`
+/// `asterope rso`: `solve` for a frame whose streaks are wanted.
+pub fn rso(args: &[String]) -> CommandResult {
+    if !args.iter().any(|arg| arg == "--exposure") {
+        return Err("usage: asterope rso <image> --exposure SECONDS [options of solve]".into());
+    }
+    solve(args)
+}
+
 pub fn solve(args: &[String]) -> CommandResult {
     let args = Args::parse(
         args,
@@ -349,18 +369,38 @@ pub fn solve(args: &[String]) -> CommandResult {
             "hdu",
             "tolerance",
             "match-radius",
+            "wcs",
+            "exposure",
+            "rate",
+            "time",
+            "tdm",
+            "iod",
+            "station",
+            "object",
         ],
         &["json", "equidistant", "mirrored"],
     )?;
     let [path] = args.positional() else {
         return Err("usage: asterope solve <image> [--fov DEG] [options]".into());
     };
+    let exposure = args.value::<f64>("exposure")?;
+    if exposure.is_some_and(|seconds| seconds <= 0.0 || !seconds.is_finite()) {
+        return Err("--exposure is the exposure in seconds".into());
+    }
+    if exposure.is_none() && (args.text("tdm").is_some() || args.text("iod").is_some()) {
+        return Err("--tdm and --iod report streaks, which --exposure SECONDS turns on".into());
+    }
+    if exposure.is_some() && args.text("index").is_some() {
+        return Err("streaks are measured on a frame solved here: leave --index out".into());
+    }
+    let image_path = path;
     let mut image = frame_io::load(Path::new(path), raw_size(&args)?, args.text("hdu"))?;
     if args.switch("mirrored") {
         image.pixels = asterope_core::detect::mirrored(image.width as usize, &image.pixels);
     }
     let catalog = load_catalog(&args)?;
     let mut solver = solver_for(&args, &image)?;
+    let mut scratch = Scratch::growing();
     let frame = Frame::new(image.width, image.height, &image.pixels).map_err(text)?;
     let known = known_camera(&args, image.width, image.height)?;
     let start = Instant::now();
@@ -369,7 +409,7 @@ pub fn solve(args: &[String]) -> CommandResult {
         let camera = known.ok_or("--index needs the camera it was built for: --fov or --camera")?;
         let bytes = fs::read(index_path)?;
         let index = Index::from_bytes(&bytes).map_err(text)?;
-        let mut tracker = StarTracker::new(camera, catalog, index).map_err(text)?;
+        let mut tracker = StarTracker::new(camera, catalog.clone(), index).map_err(text)?;
         tracker.set_solver(solver);
         let Fix {
             solution,
@@ -383,7 +423,10 @@ pub fn solve(args: &[String]) -> CommandResult {
             event: None,
         }
     } else {
-        let detected = detect(&frame, &solver.detect).map_err(text)?;
+        // In working memory that is kept, so that streaks can be measured
+        // in it afterwards.
+        detect_in(&frame, &solver.detect, &mut scratch).map_err(text)?;
+        let detected = scratch.detections().to_vec();
         let found = match known {
             Some(camera) => {
                 if photographic(&args, &image) {
@@ -413,17 +456,10 @@ pub fn solve(args: &[String]) -> CommandResult {
                     BLEND_PIXELS,
                 )
                 .map_err(text)?;
-                solve_with_scale_search(
-                    &detected.detections,
-                    &camera,
-                    &index,
-                    &catalog,
-                    &solver,
-                    &search,
-                )
+                solve_with_scale_search(&detected, &camera, &index, &catalog, &solver, &search)
             }
             None => solve_unknown_fov(
-                &detected.detections,
+                &detected,
                 (image.width, image.height),
                 &catalog,
                 &solver,
@@ -435,19 +471,229 @@ pub fn solve(args: &[String]) -> CommandResult {
         Solved {
             camera: found.camera,
             solution: found.lis.solution,
-            detections: detected.detections.len(),
+            detections: detected.len(),
             event: None,
         }
     };
-    print!(
-        "{}",
-        report(
-            &solved,
-            start.elapsed().as_secs_f64() * 1e3,
-            args.switch("json")
-        )
+    let mut out = report(
+        &solved,
+        start.elapsed().as_secs_f64() * 1e3,
+        args.switch("json"),
     );
+    if let (Some(path), Some(solution)) = (args.text("wcs"), &solved.solution) {
+        let wcs = Wcs::new(&solved.camera, &solution.attitude)
+            .ok_or("this camera cannot be written as world coordinates")?;
+        // A FITS file stores its bottom row first; the keywords follow the file.
+        let stored = match frame_io::extension(Path::new(image_path)).as_str() {
+            "fits" | "fit" | "fts" => wcs.bottom_first(image.height),
+            _ => wcs,
+        };
+        fs::write(path, stored.text())?;
+    }
+    if let Some(exposure) = exposure {
+        let objects = objects_in(
+            &args, &frame, &solver, &scratch, &solved, &catalog, exposure,
+        )?;
+        if args.switch("json") {
+            // Into the object the report ends with.
+            out.truncate(out.trim_end().len().saturating_sub(1));
+            let _ = writeln!(out, ",\"rso\":[{}]}}", objects.json.join(","));
+        } else {
+            out += &objects.text;
+        }
+    }
+    print!("{out}");
     Ok(())
+}
+
+/// What `--exposure` adds to a solved frame.
+struct Objects {
+    text: String,
+    json: Vec<String>,
+}
+
+/// The instant `--time` names, with its Julian date.
+fn frame_time(args: &Args) -> Result<Option<(UtcTime, f64)>, Box<dyn Error>> {
+    args.text("time")
+        .map(|stamp| {
+            UtcTime::parse(stamp)
+                .map(|time| (time, time.julian_date()))
+                .ok_or_else(|| "--time is UTC as YYYY-MM-DDThh:mm:ss[.fff]".into())
+        })
+        .transpose()
+}
+
+/// Measures the streaks of a solved frame, keeps those that moved against
+/// the stars, prints them and writes the files asked for.
+fn objects_in(
+    args: &Args,
+    frame: &Frame,
+    solver: &SolverConfig,
+    scratch: &Scratch,
+    solved: &Solved,
+    catalog: &Catalog,
+    exposure: f64,
+) -> Result<Objects, Box<dyn Error>> {
+    let mut out = Objects {
+        text: String::new(),
+        json: Vec::new(),
+    };
+    let (camera, Some(solution)) = (&solved.camera, &solved.solution) else {
+        return Ok(out);
+    };
+    let mut streaks = [Streak::default(); 64];
+    let measured = streaks_in(
+        frame,
+        &solver.detect,
+        &StreakConfig::default(),
+        scratch,
+        &mut streaks,
+    )
+    .map_err(text)?;
+    let time = frame_time(args)?;
+    let body_rate = args.text("rate").map(parse_rate).transpose()?;
+    let mut field = vec![(0.0, 0.0); 4096];
+    let stars = star_positions(catalog, camera, solution.q, &mut field).map_err(text)?;
+    let scene = RsoScene {
+        camera,
+        attitude: solution.q,
+        body_rate,
+        exposure,
+        time: 0.0,
+        // Terrestrial time runs 69.184 s ahead of UTC since 2017.
+        jd_tt: time.map(|(_, jd)| jd + 69.184 / 86_400.0),
+        observer_km: Vec3::ZERO,
+        zero_point: zero_point(&solution.matches, scratch.detections()),
+        field: field.get(..stars).unwrap_or(&[]),
+    };
+    let blank = RsoObservation {
+        ends: [Vec3::Z; 2],
+        ends_if_reversed: [Vec3::Z; 2],
+        middle: Vec3::Z,
+        direction_known: false,
+        rate: 0.0,
+        mag: None,
+        snr: 0.0,
+        time: 0.0,
+        exposure: 0.0,
+        ends_px: [(0.0, 0.0); 2],
+    };
+    let mut found = [blank; 64];
+    let stats = extract(
+        &streaks[..measured.found],
+        &scene,
+        &RsoConfig::default(),
+        &mut found,
+    );
+    let found = &found[..stats.objects];
+
+    let _ = writeln!(
+        out.text,
+        "streaks: {} moved against the stars, {} with them, {} planets, {} particle tracks, {} cut by the edge",
+        stats.objects, stats.stars, stats.planets, stats.particle_tracks, stats.cut_by_edge
+    );
+    for object in found {
+        let [first, last] = object.ends.map(radec);
+        let middle = radec(object.middle);
+        let [(x0, y0), (x1, y1)] = object.ends_px;
+        let magnitude = object.mag.map_or("null".to_string(), |m| format!("{m:.2}"));
+        let _ = writeln!(
+            out.text,
+            "object  ends RA {:.5} Dec {:+.5} and RA {:.5} Dec {:+.5} deg  (either may be the first)  {:.1}\"/s  mag {}  SNR {:.0}",
+            first.0 / DEG,
+            first.1 / DEG,
+            last.0 / DEG,
+            last.1 / DEG,
+            object.rate / ARCSEC,
+            magnitude.replace("null", "-"),
+            object.snr
+        );
+        out.json.push(format!(
+            "{{\"ends_deg\":[[{:.6},{:.6}],[{:.6},{:.6}]],\"middle_deg\":[{:.6},{:.6}],\"direction_known\":false,\
+             \"rate_arcsec_s\":{:.2},\"magnitude\":{magnitude},\"snr\":{:.1},\"ends_px\":[[{x0:.2},{y0:.2}],[{x1:.2},{y1:.2}]]}}",
+            first.0 / DEG,
+            first.1 / DEG,
+            last.0 / DEG,
+            last.1 / DEG,
+            middle.0 / DEG,
+            middle.1 / DEG,
+            object.rate / ARCSEC,
+            object.snr
+        ));
+    }
+
+    let wants_files = args.text("tdm").is_some() || args.text("iod").is_some();
+    let (Some((time, _)), true) = (time, wants_files) else {
+        if wants_files {
+            return Err("--tdm and --iod need --time, the middle of the exposure in UTC".into());
+        }
+        return Ok(out);
+    };
+    let label = args.text("object").unwrap_or("UNKNOWN");
+    // One frame gives where each object was at the middle of the exposure,
+    // whichever way it went; that is what is reported.
+    if let Some(path) = args.text("tdm") {
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| {
+                UtcTime::from_julian_date(2_440_587.5 + since.as_secs_f64() / 86_400.0)
+            })
+            .unwrap_or(time);
+        let message = Tdm {
+            originator: "ASTEROPE".into(),
+            created,
+            segments: found
+                .iter()
+                .enumerate()
+                .map(|(index, object)| {
+                    let (ra, dec) = radec(object.middle);
+                    TdmSegment {
+                        sensor: format!("STATION {}", args.text("station").unwrap_or("0000")),
+                        object: format!("{label} {}", index + 1),
+                        observations: vec![AngleObservation {
+                            time,
+                            ra_deg: ra / DEG,
+                            dec_deg: dec / DEG,
+                            mag: object.mag,
+                        }],
+                    }
+                })
+                .collect(),
+        };
+        fs::write(path, message.text())?;
+    }
+    if let Some(path) = args.text("iod") {
+        let station = args.value_or("station", 0u16)?;
+        let lines: Vec<String> = found
+            .iter()
+            .map(|object| {
+                let (ra, dec) = radec(object.middle);
+                IodObservation {
+                    object: 0,
+                    designation: String::new(),
+                    station,
+                    conditions: 'G',
+                    time,
+                    // The middle of the exposure is known as well as the
+                    // exposure is timed; a tenth of it is assumed.
+                    time_sigma: 0.1 * exposure,
+                    ra_deg: ra / DEG,
+                    dec_deg: dec / DEG,
+                    position_sigma_deg: camera.pixel_scale() / DEG,
+                    mag: object.mag,
+                }
+                .line()
+                .trim_end()
+                .to_string()
+            })
+            .collect();
+        fs::write(
+            path,
+            lines.join("\n") + if lines.is_empty() { "" } else { "\n" },
+        )?;
+    }
+    Ok(out)
 }
 
 fn parse_rate(text: &str) -> Result<Vec3, Box<dyn Error>> {
@@ -1158,11 +1404,12 @@ pub fn compare_ecsv(args: &[String]) -> CommandResult {
     let worst = separations[separations.len() - 1];
     let off_axis = separations.iter().map(|s| s.1).sum::<f64>() / separations.len() as f64;
     println!(
-        "LOCK  {} of {} matched  field {:.2} deg  k1 {:+.3}  {} points at {:.0} deg off axis: median {:.3} deg ({:.1} px), worst {:.3} deg",
+        "LOCK  {} of {} matched  field {:.2} deg  k1 {:+.3}  k2 {:+.3}  {} points at {:.0} deg off axis: median {:.3} deg ({:.1} px), worst {:.3} deg",
         solution.matches.len(),
         detected.detections.len(),
         found.camera.fov_x() / DEG,
         found.camera.distortion.k1,
+        found.camera.distortion.k2,
         separations.len(),
         off_axis,
         median,

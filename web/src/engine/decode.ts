@@ -256,6 +256,7 @@ export function decodeSolve(b: Buffer): SolveResult {
       cx: at(b, 26),
       cy: at(b, 27),
       k1: at(b, 28),
+      k2: Number.isFinite(at(b, 31)) ? at(b, 31) : 0,
       fovXDeg: at(b, 29),
     equidistant: at(b, 32) === 1,
     },

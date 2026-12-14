@@ -1172,6 +1172,171 @@ reached within 0.16 m at 10 200 km from the Earth's center, 0.003
 arcseconds. That is one date. The published value includes corrections
 to the nutation observed for that day, which a prediction does not have.
 
+## 33. What crossed the field
+
+`tests/ssa.rs` draws 1 000 frames of the reference camera (14 degrees,
+1024 x 1024, 0.1 s), each with the stars of the catalog, one satellite
+streak 30 to 150 pixels long of magnitude 0 to 3, and three particle
+tracks on average. Half of the frames turn at 1 to 3 degrees a second, so
+that the stars are trails of 7 to 22 pixels themselves, and a quarter
+look at Mars, Jupiter or Saturn. Each frame is solved, its streaks are
+measured (`detect::streaks_in`) and sorted (`rso::extract`) with the
+attitude the solver found, not the true one.
+
+Five runs of 1 000 frames. The rules that tell star trails from objects
+were shaped on the first three (seeds 404, 2025 and 7) and then left
+alone; the last two (11 and 31337) were drawn afterwards.
+
+| What | Streaks, five runs | Taken for an object |
+|---|---|---|
+| Star trails, in the frames that turn | 6 806, 6 822, 6 980, 7 453, 6 620 | 0 |
+| The planet's trail | 77, 67, 69, 74, 67 | 0; named a planet every time |
+| Particle tracks | 1 140, 1 187, 1 181, 1 138, 1 130 | 0 |
+| Anything else in the frames at rest | | 0 |
+
+| | Seed 404 | 2025 | 7 | 11 | 31337 |
+|---|---|---|---|---|---|
+| Frames solved to 0.05 degrees | 996 | 999 | 995 | 997 | 996 |
+| Objects found, of those | 984 | 994 | 993 | 987 | 990 |
+| Ends, RMS over all, pixels | 0.133 | 0.114 | 0.103 | 0.118 | 0.367 |
+| Ends more than a pixel off | 1 | 1 | 0 | 2 | 3 |
+| The other ends, RMS, pixels | 0.112 | 0.111 | 0.103 | 0.111 | 0.112 |
+| Worst end, pixels | 3.17 | 1.21 | 0.60 | 1.34 | 14.54 |
+
+By magnitude, over the first run: 345 of 346 objects of magnitude 0 to 1
+found, 329 of 331 from 1 to 2, 310 of 319 from 2 to 3. Over the five
+runs 4 948 of 4 983 objects were found, 99.3 %. The magnitude from the
+frame's own stars is within 0.04 of the truth for 90 % of the objects,
+with a median of 0.00.
+
+What the table does not flatter:
+
+- Seven ends of 9 896 are more than a pixel off, by up to 14.5 pixels,
+  and one of them carries the RMS of the last run to 0.37. In each case a
+  star or its trail lies on that end of the streak and the streak is
+  measured through it. Nothing flags such an end. Without them the ends
+  are found to 0.10 to 0.11 pixels RMS.
+- A pixel of this camera is 49.5 arcseconds, so 0.11 pixels is 5.5
+  arcseconds. On a camera of 4 degrees and 2048 pixels (7.0 arcseconds a
+  pixel) the same fraction of a pixel would be 0.8 arcseconds. That
+  figure is arithmetic; no frame of such a camera was drawn for it.
+- An object is missed when its streak is broken by a star lying across it
+  (the pieces are counted: 2 to 11 a run), and when it runs along a
+  star's trail closely enough to be taken for it.
+- Before the rules were what they are, the first run took 21 of 2 440
+  star trails for objects at 1 to 1.5 degrees a second, and three other
+  streaks in frames at rest. Four things were missing: the width of a streak judged
+  after the fit and not only by its lit footprint; pixels far off a first
+  fit left out of a second; two stars close together, and two trails run
+  into one, known by the catalog stars at their ends; and a faint trail
+  measured too long, known by the catalog star whose trail it lies along.
+- Every star drawn is in the catalog. A real sky has stars below any
+  catalog, and two such stars close together, or their trails, would be
+  reported as an object.
+- The streaks are straight, of even brightness, and drawn with the star
+  image of the simulator. A tumbling object, a curved track and a real
+  point-spread function are not in the test.
+
+## 34. Which end came first
+
+One frame cannot say which end of a streak the object entered by.
+`rso::link` settles it from two frames. `two_frames_settle_the_direction`
+makes 1 000 pairs of frames a second apart, each with one or two objects
+on great circles at 0.3 to 1.5 degrees a second, half of the pairs with
+the camera turning, and with every end displaced by 0.15 pixels of
+noise.
+
+| | |
+|---|---|
+| Objects seen in both frames | 1 495 |
+| Observations given an order, over both frames | 2 980 |
+| Ordered the wrong way round | 0 |
+| Paired with another object | 0 |
+| Left without an order by `link` | 6 |
+
+The ends here are computed and then disturbed, not measured in rendered
+frames; section 33 measures ends, and this test starts from its accuracy.
+
+## 35. Tracking messages and observation lines
+
+| Format | Test | Result |
+|---|---|---|
+| CCSDS tracking data message, keyword-value notation | `tdm::tests`, `crates/asterope-py/tests` | A message of two objects reads back field by field: names, times, magnitudes; angles within 1e-9 degrees (0.000004 arcseconds); written again, the same text |
+| IOD line | `iod::tests` | A line is laid out column by column as the published description gives it, and its two example lines are read; a line reads back to what the format holds, 0.001 minutes of time in right ascension and 0.0001 degrees in declination (0.9 and 0.36 arcseconds) |
+| Text that is not one | `tdm::tests`, `iod::tests` | Truncated, shuffled and overwritten input is refused with an error value, no panic |
+
+No program other than this one read the files. The message was compared
+with the CCSDS standard by eye, and the IOD line with its description
+and examples.
+
+## 36. World coordinates
+
+`asterope-io` writes the solution as FITS keywords: `TAN` for a
+perspective lens, `ARC` for an equidistant one, and the lens distortion
+as SIP polynomials. The reverse polynomials (sky to pixel) are the
+Brown-Conrady terms themselves; the forward ones (pixel to sky) are
+fitted, up to the ninth order. `wcs::tests` compares both with the
+camera model over a 21 x 21 grid of the detector:
+
+| Camera | SIP order, forward and reverse | Pixel to sky | Sky to pixel | There and back |
+|---|---|---|---|---|
+| Pinhole, 11 degrees, 2048 x 1536 | none | 5e-12 px | 7e-12 px | 0 |
+| with k1 +0.117 | 3 and 3 | 0.0020 px | 7e-12 px | 0.0020 px |
+| with k1 -0.21, k2 +0.4 | 5 and 5 | 0.00008 px | 7e-12 px | 0.00008 px |
+| with k1 +0.09 and tangential terms, off-center | 3 and 3 | 0.0015 px | 7e-12 px | 0.0016 px |
+| Equidistant, 82 degrees, 1280 x 720 | none | 1e-12 px | 7e-13 px | 0 |
+| with k1 -0.13 | 9 and 3 | 0.014 px | 6e-13 px | 0.010 px |
+| with k1 and k2 | 9 and 5 | 0.042 px | 6e-13 px | 0.027 px |
+
+The same keywords read by astropy 8 (`crates/asterope-py/tests`, skipped
+where astropy is not installed), on a 1280 x 960 detector unless noted,
+for the image as shown and as a FITS file stores it:
+
+| Lens | Pixel to sky, astropy against the camera model | Sky to pixel |
+|---|---|---|
+| 14 degrees, k1 -0.08 | 0.0016 px | 1e-10 px |
+| 40 degrees, k1 -0.12, k2 +0.10 | 0.0001 px | 3e-11 px |
+| 20 degrees, k1 +0.05 and tangential terms | 0.0065 px | 7e-11 px |
+| Equidistant, 88 degrees, k1 -0.13, 1280 x 720 | 0.029 px | 1e-11 px |
+| The same lens on 1280 x 960 | 0.149 px | 1e-11 px |
+| 14 degrees, no distortion | below 1e-4 px | 1e-10 px |
+
+The last but one row is past what polynomials of the ninth order follow:
+in the corners of a 4:3 detector behind the 88 degree lens the forward
+polynomials are off by 0.15 pixels. The reverse ones stay exact. The
+workbench writes its keywords with this code, and its test compares them
+with the camera model to 1e-8 degrees for a lens without distortion.
+
+## 37. A second radial coefficient
+
+When the field of view is fitted, a second radial coefficient is now
+tried after the first, and kept only when there are at least 24 matched
+stars reaching 0.6 of the way to the corner, the fit improves by more
+than the information criterion asks of one more parameter, the radial
+law stays monotone over the detector, and no matched star is lost.
+Otherwise the result is the one of 0.1.0, bit for bit.
+
+`tests/second_coefficient.rs`, 40 frames each of a 40 degree lens:
+
+| Lens | Frames solved | Given a second coefficient | k1, median | k2, median |
+|---|---|---|---|---|
+| k1 -0.12 | 40 | 0 | -0.1201 | |
+| k1 -0.12, k2 +0.10 | 40 | 40 | -0.1197 | +0.0990 |
+
+On real frames (`crates/asterope-cli/tests/real_frames.rs`, 23 meteor
+cameras and 2 star tracker frames, values on record from before the
+change): no frame is given a second coefficient, and all 25 rows of
+field, k1, pointing, residual, matches and difference at the edge are
+the same to the last printed digit before and after. The two frames that
+ship with the workbench are unchanged as well.
+
+That includes the cameras whose fitted lens is off by one to two and a
+half degrees at the frame edge (US001P, USL003, US000J). On USL003 the
+second coefficient lowers the squared residual from 207.54 to 207.29
+square pixels, which the criterion counts as worse, not better. Whatever
+puts those edges off, it is not a missing second radial term; the
+difference at the edge did not change.
+
 ## Supporting tests
 
 | Property | Test | Result |
@@ -1184,7 +1349,7 @@ to the nutation observed for that day, which a prediction does not have.
 | No panic on hostile input | `tests/robustness.rs`, `fits::tests::survives_corrupted_and_random_files` | 100 000 corrupted catalogs, 100 000 corrupted FITS files, 4 000 arbitrary frames, 3 000 arbitrary sensors, 20 000 degenerate Wahba problems, garbage detections |
 | k-vector range equals a brute-force scan | `index::tests::k_vector_range_matches_brute_force` | 10 000 random ranges identical |
 | Distortion round trip | `camera::tests::distortion_round_trip_is_sub_nanopixel` | < 1e-9 px |
-| Frame and sign conventions | `attitude::angles::tests`, `orion_belt_projects_where_expected`, `web/src/lib/export.test.ts` | north up, east left at roll 0; WCS agrees with the camera model to 1e-8 degrees |
+| Frame and sign conventions | `attitude::angles::tests`, `orion_belt_projects_where_expected`, `web/src/lib/export.test.ts` | north up, east left at roll 0; the keywords the engine writes for the workbench agree with the camera model to 1e-8 degrees |
 | Motion blur | `sim::tests::body_rate_smears_stars_without_losing_flux` | flux kept, trail centered, variance grows by L²/12 |
 | Catalog reader rejects corruption | `catalog::tests::rejects_corruption_without_panicking` | error values, no panic |
 | Same seed, same frame | `sim::tests::same_seed_gives_identical_frames` | bit-identical |
@@ -1198,9 +1363,11 @@ to the nutation observed for that day, which a prediction does not have.
 | FITS writer | `fits::tests::encoded_frame_reads_back_unchanged` | round trip exact |
 | Whole application | `web/e2e/app.spec.ts` (Playwright) | 11 scenarios in each of three browser engines: lock and slew, loss of lock, sequence tracking, bundled frames with and without a field of view, validation suites, recorded video tracked and exported, design prediction against the simulator, what blinds a camera along an orbit, manual, a mirrored image, a phone-width screen |
 | A mirrored frame is refused | `tests/mirrored_image.rs` | 60 of 60 refused; 60 of 60 solved once flipped back |
-| Python interface equals the command line | `crates/asterope-py/tests` | 7 tests; the same attitude from the same onboard files |
+| Python interface equals the command line | `crates/asterope-py/tests` | 21 tests; the same attitude from the same onboard files; a streak reported with its ends, a tracking message read back, world coordinates against astropy |
 | The frames that ship with the workbench stay solved | `crates/asterope-cli/tests/bundled_frames.rs` | the photograph and the meteor-camera frame, solved blind: same lens, field within 0.05 degrees, pointing within 0.02 degrees and no larger residual than on record |
-| The C interface keeps to its memory | `asterope-ffi/tests/in_place.rs` under Miri | a tracker made in a caller's buffer, frames, matches, scrub and preprocessing: no undefined behaviour found |
+| The C interface keeps to its memory | `asterope-ffi/tests/in_place.rs` under Miri | a tracker made in a caller's buffer, frames, matches, scrub, preprocessing and the argument checks of `asterope_tracker_rso`: no undefined behaviour found |
+| The C interface reports a streak | `asterope-ffi/tests/api.rs` | a streak drawn into a solved frame comes back with its ends in pixels and on the sky |
+| Real frames stay solved | `crates/asterope-cli/tests/real_frames.rs` | 23 meteor cameras and 2 star tracker frames, solved blind and compared with the values on record; skipped when the frames were not fetched |
 | A C program runs the tracker without an allocator | `examples/bare-metal-c` under QEMU | both frames to the build machine's bits |
 | Every command in the documentation runs | `scripts/check-doc-commands.mjs` | each `asterope` line of the documents, in order; the onboard files it builds are the shipped ones byte for byte |
 
@@ -1424,10 +1591,37 @@ take about 4 seconds on the development machine.
   workbench does not use it.
 - The RISC-V build links, with and without an allocator, and has never been
   executed: no RISC-V emulator was installed where the checks ran.
-- The real frames under "Real cameras" were solved by hand for 0.1.0 and
-  are not in the repository. No test runs them again; only the two frames
-  that ship with the workbench are tested on every change
-  (`crates/asterope-cli/tests/bundled_frames.rs`).
+- The real frames under "Real cameras" are not in the repository.
+  `node scripts/fetch-real-frames.mjs` fetches one frame of each of the 23
+  meteor cameras and the two star tracker frames that could be reached,
+  with their checksums, and `crates/asterope-cli/tests/real_frames.rs`
+  solves them against the values on record. Where they were not fetched
+  the test is skipped, as it is in continuous integration; only the two
+  frames that ship with the workbench are tested on every change
+  (`crates/asterope-cli/tests/bundled_frames.rs`). Six of the eight star
+  tracker frames and the 54 degree camera are not in the set.
+- Streaks (section 33) were measured in simulated frames only. The
+  meteor-camera frame that ships with the workbench holds a real trail,
+  which `asterope solve --exposure` reports, and nothing says where its
+  ends truly are. No frame of a satellite with a known orbit was tried,
+  and no orbit was determined from a reported observation.
+- The end accuracy for a narrow camera (0.8 arcseconds at 4 degrees and
+  2048 pixels) is the measured fraction of a pixel times that camera's
+  pixel, not a measurement.
+- An end of a streak that a star lies on is measured through the star and
+  is not flagged. Stars below the catalog are not known to the sorting.
+- `rso::link` (section 34) was given ends with noise added, not ends
+  measured in frames, and two frames only; it keeps no track over more.
+- No other program read the tracking messages or the IOD lines written
+  here. An IOD line cannot say where an observer in orbit was.
+- The world coordinates were compared with astropy 8 and with no other
+  reader. On a 4:3 detector behind the 88 degree lens they are off by
+  0.15 pixels in the corners, pixel to sky.
+- Miri runs `asterope_tracker_rso` up to a frame that is not solved; the
+  measurement of a streak is too slow for it and is tested natively.
+- Streaks are in the core library, the command line, the C and Python
+  interfaces. The workbench does not show them, and several heads do not
+  share them.
 - Nothing has run on flight hardware or on any microcontroller. The embedded
   build runs under an emulator (section 20), which shows the arithmetic is
   the same and says nothing about time.

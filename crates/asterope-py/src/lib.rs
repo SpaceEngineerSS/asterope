@@ -7,16 +7,21 @@
 use asterope_core::calib::solve_unknown_fov;
 use asterope_core::camera::{Camera, Distortion, Projection};
 use asterope_core::catalog::{Catalog, Designation};
-use asterope_core::detect::{detect, Frame};
+use asterope_core::detect::{detect, streaks_in, Frame, Streak, StreakConfig};
 use asterope_core::filter::GyroNoise;
-use asterope_core::flight::{Fix as CoreFix, GyroAiding, StarTracker as CoreTracker};
+use asterope_core::flight::{Fix as CoreFix, FlightFix, GyroAiding, StarTracker as CoreTracker};
 use asterope_core::index::{Index, PairIndex};
 use asterope_core::lis::Solution;
-use asterope_core::math::{Quat, Vec3, ARCSEC, DEG};
+use asterope_core::math::{Mat3, Quat, Vec3, ARCSEC, DEG};
 use asterope_core::pipeline::SolverConfig;
+use asterope_core::rso::{
+    extract, radec, star_positions, zero_point, RsoConfig, RsoObservation, RsoScene,
+};
+use asterope_core::scratch::Scratch;
 use asterope_core::sim::SensorModel;
 use asterope_core::track::TrackEvent;
 use asterope_core::AsteropeError;
+use asterope_io::{AngleObservation, Tdm, TdmSegment, UtcTime, Wcs};
 use numpy::{PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -56,6 +61,123 @@ fn camera_for(
     Ok(camera)
 }
 
+/// Something that moved against the stars during the exposure.
+#[pyclass(get_all, frozen)]
+#[derive(Clone)]
+struct Rso {
+    /// (ra, dec) of the two ends of the streak, degrees, ICRS. One frame
+    /// does not say which end came first.
+    ends_deg: ((f64, f64), (f64, f64)),
+    /// (ra, dec) at the middle of the exposure, degrees.
+    middle_deg: (f64, f64),
+    /// False for a single frame: either end may be the first.
+    direction_known: bool,
+    /// Rate against the stars, arcseconds per second.
+    rate_arcsec_s: f64,
+    /// From the matched stars of the same frame; None without them.
+    magnitude: Option<f64>,
+    snr: f64,
+    /// (x, y) of the two ends in the frame, pixels.
+    ends_px: ((f64, f64), (f64, f64)),
+}
+
+/// What an exposure time adds to a solved frame.
+struct Exposure {
+    seconds: f64,
+    rate: Option<Vec3>,
+    jd_tt: Option<f64>,
+}
+
+impl Exposure {
+    fn new(
+        seconds: Option<f64>,
+        rate_deg_s: Option<(f64, f64, f64)>,
+        jd_tt: Option<f64>,
+    ) -> PyResult<Option<Exposure>> {
+        match seconds {
+            None => Ok(None),
+            Some(seconds) if seconds > 0.0 && seconds.is_finite() => Ok(Some(Exposure {
+                seconds,
+                rate: rate_deg_s.map(|(x, y, z)| Vec3::new(x, y, z).scale(DEG)),
+                jd_tt,
+            })),
+            Some(_) => Err(PyValueError::new_err(
+                "the exposure is in seconds, above zero",
+            )),
+        }
+    }
+}
+
+/// The objects of a frame whose detection and matches are in `scratch`.
+fn objects(
+    frame: &Frame,
+    tracker: &CoreTracker<'static>,
+    attitude: Quat,
+    exposure: &Exposure,
+    scratch: &Scratch,
+) -> PyResult<Vec<Rso>> {
+    const MOST: usize = 64;
+    let mut streaks = [Streak::default(); MOST];
+    let measured = streaks_in(
+        frame,
+        &tracker.solver().detect,
+        &StreakConfig::default(),
+        scratch,
+        &mut streaks,
+    )
+    .map_err(invalid)?;
+    let mut field = vec![(0.0, 0.0); 4096];
+    let stars = star_positions(tracker.catalog(), tracker.camera(), attitude, &mut field)
+        .map_err(invalid)?;
+    let scene = RsoScene {
+        camera: tracker.camera(),
+        attitude,
+        body_rate: exposure.rate,
+        exposure: exposure.seconds,
+        time: 0.0,
+        jd_tt: exposure.jd_tt,
+        observer_km: Vec3::ZERO,
+        zero_point: zero_point(scratch.matches(), scratch.detections()),
+        field: field.get(..stars).unwrap_or(&[]),
+    };
+    let blank = RsoObservation {
+        ends: [Vec3::Z; 2],
+        ends_if_reversed: [Vec3::Z; 2],
+        middle: Vec3::Z,
+        direction_known: false,
+        rate: 0.0,
+        mag: None,
+        snr: 0.0,
+        time: 0.0,
+        exposure: 0.0,
+        ends_px: [(0.0, 0.0); 2],
+    };
+    let mut found = [blank; MOST];
+    let stats = extract(
+        streaks.get(..measured.found).unwrap_or(&[]),
+        &scene,
+        &RsoConfig::default(),
+        &mut found,
+    );
+    let degrees = |direction: Vec3| {
+        let (ra, dec) = radec(direction);
+        (ra / DEG, dec / DEG)
+    };
+    Ok(found
+        .iter()
+        .take(stats.objects)
+        .map(|object| Rso {
+            ends_deg: (degrees(object.ends[0]), degrees(object.ends[1])),
+            middle_deg: degrees(object.middle),
+            direction_known: object.direction_known,
+            rate_arcsec_s: object.rate / ARCSEC,
+            magnitude: object.mag,
+            snr: object.snr,
+            ends_px: (object.ends_px[0], object.ends_px[1]),
+        })
+        .collect())
+}
+
 /// One matched star.
 #[pyclass(get_all, frozen)]
 #[derive(Clone)]
@@ -89,6 +211,9 @@ struct Fix {
     detections: usize,
     /// Body rate about the sensor axes, degrees per second.
     body_rate_deg_s: (f64, f64, f64),
+    /// What moved against the stars; empty unless the frame was given
+    /// with its exposure.
+    rso: Vec<Rso>,
 }
 
 fn event_name(event: TrackEvent) -> &'static str {
@@ -133,6 +258,7 @@ fn fix_from(event: TrackEvent, solution: Option<&Solution>, detections: usize, r
         chance_probability: solution.map(|s| s.chance_probability),
         detections,
         body_rate_deg_s: (rate.x / DEG, rate.y / DEG, rate.z / DEG),
+        rso: Vec::new(),
     }
 }
 
@@ -164,6 +290,23 @@ impl StarTracker {
             )));
         }
         Ok(data)
+    }
+
+    /// The fix of a frame solved in `scratch`, with its objects.
+    fn with_objects(
+        &self,
+        data: &[u16],
+        fix: &FlightFix,
+        exposure: &Exposure,
+        scratch: &Scratch,
+    ) -> PyResult<Fix> {
+        let solution = fix.fit.map(|fit| Solution::new(&fit, scratch.matches()));
+        let mut out = fix_from(fix.event, solution.as_ref(), fix.detections, fix.body_rate);
+        if let Some(attitude) = fix.attitude() {
+            let frame = Frame::new(self.width, self.height, data).map_err(invalid)?;
+            out.rso = objects(&frame, &self.inner, attitude, exposure, scratch)?;
+        }
+        Ok(out)
     }
 }
 
@@ -226,23 +369,58 @@ impl StarTracker {
         })
     }
 
-    /// Solves one frame on its own, by a lost-in-space search.
-    fn solve(&self, frame: PyReadonlyArray2<'_, u16>) -> PyResult<Fix> {
+    /// Solves one frame on its own, by a lost-in-space search. With
+    /// `exposure` in seconds the streaks of the frame are measured too and
+    /// `Fix.rso` lists those that moved against the stars; `rate_deg_s` is
+    /// the body rate about the sensor axes when the camera turned, and
+    /// `jd_tt` the Julian date, which places the planets and the Moon.
+    #[pyo3(signature = (frame, *, exposure=None, rate_deg_s=None, jd_tt=None))]
+    fn solve(
+        &self,
+        frame: PyReadonlyArray2<'_, u16>,
+        exposure: Option<f64>,
+        rate_deg_s: Option<(f64, f64, f64)>,
+        jd_tt: Option<f64>,
+    ) -> PyResult<Fix> {
         let data = self.checked(&frame)?;
-        self.inner
-            .solve(data)
-            .map(|fix| fix_of(&fix))
-            .map_err(invalid)
+        let Some(exposure) = Exposure::new(exposure, rate_deg_s, jd_tt)? else {
+            return self
+                .inner
+                .solve(data)
+                .map(|fix| fix_of(&fix))
+                .map_err(invalid);
+        };
+        let mut scratch = Scratch::growing();
+        let fix = self.inner.solve_in(data, &mut scratch).map_err(invalid)?;
+        self.with_objects(data, &fix, &exposure, &scratch)
     }
 
     /// Processes the frame taken `dt` seconds after the previous one:
-    /// tracked from the last solution when there is one.
-    fn update(&mut self, frame: PyReadonlyArray2<'_, u16>, dt: f64) -> PyResult<Fix> {
+    /// tracked from the last solution when there is one. `exposure`,
+    /// `rate_deg_s` and `jd_tt` as for `solve`.
+    #[pyo3(signature = (frame, dt, *, exposure=None, rate_deg_s=None, jd_tt=None))]
+    fn update(
+        &mut self,
+        frame: PyReadonlyArray2<'_, u16>,
+        dt: f64,
+        exposure: Option<f64>,
+        rate_deg_s: Option<(f64, f64, f64)>,
+        jd_tt: Option<f64>,
+    ) -> PyResult<Fix> {
         let data = self.checked(&frame)?;
-        self.inner
-            .update(data, dt)
-            .map(|fix| fix_of(&fix))
-            .map_err(invalid)
+        let Some(exposure) = Exposure::new(exposure, rate_deg_s, jd_tt)? else {
+            return self
+                .inner
+                .update(data, dt)
+                .map(|fix| fix_of(&fix))
+                .map_err(invalid);
+        };
+        let mut scratch = Scratch::growing();
+        let fix = self
+            .inner
+            .update_in(data, dt, &mut scratch)
+            .map_err(invalid)?;
+        self.with_objects(data, &fix, &exposure, &scratch)
     }
 
     /// Forgets the tracked attitude.
@@ -402,14 +580,166 @@ fn simulate<'py>(
     PyArray2::from_vec2(py, &rows).map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+fn utc(stamp: &str) -> PyResult<UtcTime> {
+    UtcTime::parse(stamp)
+        .ok_or_else(|| PyValueError::new_err("the time is UTC as YYYY-MM-DDThh:mm:ss[.fff]"))
+}
+
+/// A CCSDS tracking data message (KVN) of right ascension and declination.
+/// `tracks` is a list of (object name, observations) and each observation
+/// (time, ra_deg, dec_deg, magnitude or None), with the time in UTC as
+/// "YYYY-MM-DDThh:mm:ss.fff". Angles are written in the EME2000 frame as
+/// they come: the ICRS axes differ from it by 0.02 arcseconds.
+#[pyfunction]
+#[pyo3(signature = (tracks, *, created, sensor="STATION", originator="ASTEROPE"))]
+#[allow(clippy::type_complexity)]
+fn write_tdm(
+    tracks: Vec<(String, Vec<(String, f64, f64, Option<f64>)>)>,
+    created: &str,
+    sensor: &str,
+    originator: &str,
+) -> PyResult<String> {
+    let segments = tracks
+        .into_iter()
+        .map(|(object, observations)| {
+            Ok(TdmSegment {
+                sensor: sensor.to_string(),
+                object,
+                observations: observations
+                    .into_iter()
+                    .map(|(time, ra_deg, dec_deg, mag)| {
+                        Ok(AngleObservation {
+                            time: utc(&time)?,
+                            ra_deg,
+                            dec_deg,
+                            mag,
+                        })
+                    })
+                    .collect::<PyResult<_>>()?,
+            })
+        })
+        .collect::<PyResult<_>>()?;
+    Ok(Tdm {
+        originator: originator.to_string(),
+        created: utc(created)?,
+        segments,
+    }
+    .text())
+}
+
+/// The tracks of a tracking data message written by `write_tdm`, in the
+/// same shape.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn read_tdm(text: &str) -> PyResult<Vec<(String, Vec<(String, f64, f64, Option<f64>)>)>> {
+    let message = Tdm::parse(text).map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
+    Ok(message
+        .segments
+        .into_iter()
+        .map(|segment| {
+            let observations = segment
+                .observations
+                .iter()
+                .map(|o| (o.time.text(), o.ra_deg, o.dec_deg, o.mag))
+                .collect();
+            (segment.object, observations)
+        })
+        .collect())
+}
+
+fn lens(
+    width: u32,
+    height: u32,
+    fov_deg: f64,
+    distortion: (f64, f64, f64, f64),
+    equidistant: bool,
+) -> PyResult<Camera> {
+    let (k1, k2, p1, p2) = distortion;
+    let mut camera = camera_for(width, height, fov_deg, k1, equidistant)?;
+    camera.distortion = Distortion {
+        k2,
+        p1,
+        p2,
+        ..camera.distortion
+    };
+    Ok(camera)
+}
+
+fn attitude_of(quaternion: (f64, f64, f64, f64)) -> PyResult<Mat3> {
+    let (x, y, z, w) = quaternion;
+    Quat::new(x, y, z, w)
+        .normalized()
+        .map(|q| q.to_matrix())
+        .ok_or_else(|| PyValueError::new_err("the quaternion has no length"))
+}
+
+/// FITS world-coordinate keywords of a camera with the attitude
+/// `quaternion` (as in `Fix.quaternion`): TAN for a perspective lens, ARC
+/// for an equidistant one, the distortion as SIP polynomials. Rows are
+/// counted from the top unless `bottom_first`, the order of a FITS file.
+#[pyfunction]
+#[pyo3(signature = (width, height, fov_deg, quaternion, *, k1=0.0, k2=0.0, p1=0.0, p2=0.0, equidistant=false, bottom_first=false))]
+#[allow(clippy::too_many_arguments)]
+fn wcs_header(
+    width: u32,
+    height: u32,
+    fov_deg: f64,
+    quaternion: (f64, f64, f64, f64),
+    k1: f64,
+    k2: f64,
+    p1: f64,
+    p2: f64,
+    equidistant: bool,
+    bottom_first: bool,
+) -> PyResult<String> {
+    let camera = lens(width, height, fov_deg, (k1, k2, p1, p2), equidistant)?;
+    let wcs = Wcs::new(&camera, &attitude_of(quaternion)?)
+        .ok_or_else(|| PyValueError::new_err("this lens cannot be written as SIP polynomials"))?;
+    Ok(if bottom_first {
+        wcs.bottom_first(height).text()
+    } else {
+        wcs.text()
+    })
+}
+
+/// Where the camera model itself puts the sky position (ra, dec, degrees):
+/// (x, y) in pixels from the top left, the first pixel's center at (0, 0).
+/// None behind the camera.
+#[pyfunction]
+#[pyo3(signature = (width, height, fov_deg, quaternion, ra_deg, dec_deg, *, k1=0.0, k2=0.0, p1=0.0, p2=0.0, equidistant=false))]
+#[allow(clippy::too_many_arguments)]
+fn project(
+    width: u32,
+    height: u32,
+    fov_deg: f64,
+    quaternion: (f64, f64, f64, f64),
+    ra_deg: f64,
+    dec_deg: f64,
+    k1: f64,
+    k2: f64,
+    p1: f64,
+    p2: f64,
+    equidistant: bool,
+) -> PyResult<Option<(f64, f64)>> {
+    let camera = lens(width, height, fov_deg, (k1, k2, p1, p2), equidistant)?;
+    let (ra, dec) = (ra_deg * DEG, dec_deg * DEG);
+    let sky = Vec3::new(dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin());
+    Ok(camera.project(attitude_of(quaternion)?.mul_vec(sky)))
+}
+
 #[pymodule]
 fn asterope(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<StarTracker>()?;
     module.add_class::<Fix>()?;
     module.add_class::<Match>()?;
+    module.add_class::<Rso>()?;
     module.add_class::<ImageFix>()?;
     module.add_function(wrap_pyfunction!(solve_image, module)?)?;
     module.add_function(wrap_pyfunction!(simulate, module)?)?;
+    module.add_function(wrap_pyfunction!(write_tdm, module)?)?;
+    module.add_function(wrap_pyfunction!(read_tdm, module)?)?;
+    module.add_function(wrap_pyfunction!(wcs_header, module)?)?;
+    module.add_function(wrap_pyfunction!(project, module)?)?;
     Ok(())
 }

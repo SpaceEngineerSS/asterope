@@ -14,10 +14,10 @@ use asterope_core::index::PairIndex;
 use asterope_core::math::DEG;
 use asterope_ffi::{
     asterope_preprocess, asterope_tracker_free, asterope_tracker_init, asterope_tracker_matches,
-    asterope_tracker_new, asterope_tracker_reset, asterope_tracker_scrub,
+    asterope_tracker_new, asterope_tracker_reset, asterope_tracker_rso, asterope_tracker_scrub,
     asterope_tracker_scrub_step, asterope_tracker_set_intrinsics, asterope_tracker_set_velocity,
     asterope_tracker_size, asterope_tracker_solve, asterope_tracker_update, AsteropeCamera,
-    AsteropeEvent, AsteropeFix, AsteropeMatch, AsteropeStatus, AsteropeTracker,
+    AsteropeEvent, AsteropeFix, AsteropeMatch, AsteropeRso, AsteropeStatus, AsteropeTracker,
 };
 
 const SKY: &[u8] = asterope_catalog::HIP65;
@@ -204,6 +204,56 @@ fn small_tracker_in_a_buffer() {
         assert_eq!(count as u32, fix.matches);
         let status = asterope_tracker_update(tracker, pixels.as_ptr(), 100, 0.1, &mut fix);
         assert_eq!(status, AsteropeStatus::InvalidFrame);
+
+        // No sky was matched, so nothing in the frame has a place on it.
+        let mut objects = [AsteropeRso {
+            ra_deg: [0.0; 2],
+            dec_deg: [0.0; 2],
+            middle_ra_deg: 0.0,
+            middle_dec_deg: 0.0,
+            rate_arcsec_s: 0.0,
+            magnitude: 0.0,
+            snr: 0.0,
+            x: [0.0; 2],
+            y: [0.0; 2],
+            direction_known: 0,
+        }; 2];
+        let mut found = 9usize;
+        let rate = [0.1f64, 0.0, -0.2];
+        let call = |out: *mut AsteropeRso, capacity: usize, exposure: f64, found: *mut usize| {
+            asterope_tracker_rso(
+                tracker,
+                pixels.as_ptr(),
+                pixels.len(),
+                exposure,
+                rate.as_ptr(),
+                2_460_400.5,
+                out,
+                capacity,
+                found,
+            )
+        };
+        assert_eq!(
+            call(objects.as_mut_ptr(), 2, 0.1, &mut found),
+            AsteropeStatus::Ok
+        );
+        assert_eq!(found, 0);
+        assert_eq!(
+            call(ptr::null_mut(), 0, 0.1, &mut found),
+            AsteropeStatus::Ok
+        );
+        assert_eq!(
+            call(ptr::null_mut(), 2, 0.1, &mut found),
+            AsteropeStatus::NullPointer
+        );
+        assert_eq!(
+            call(objects.as_mut_ptr(), 2, 0.1, ptr::null_mut()),
+            AsteropeStatus::NullPointer
+        );
+        assert_eq!(
+            call(objects.as_mut_ptr(), 2, 0.0, &mut found),
+            AsteropeStatus::InvalidParameter
+        );
 
         asterope_tracker_set_velocity(tracker, 20.0, -10.0, 5.0);
         assert_eq!(

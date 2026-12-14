@@ -15,5 +15,13 @@
 extern crate alloc;
 
 pub mod fits;
+pub mod iod;
+pub mod tdm;
+pub mod time;
+pub mod wcs;
 
 pub use fits::{encode_fits_u16, parse_fits, parse_fits_plane, FitsError, FitsImage};
+pub use iod::{IodError, IodObservation};
+pub use tdm::{AngleObservation, Tdm, TdmError, TdmSegment};
+pub use time::UtcTime;
+pub use wcs::{Sip, Wcs};

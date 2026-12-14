@@ -50,6 +50,11 @@ impl<'a> Frame<'a> {
     }
 }
 
+#[cfg(feature = "ssa")]
+mod streaks;
+#[cfg(feature = "ssa")]
+pub use streaks::{streaks_in, Streak, StreakConfig, StreakKind, StreakStats};
+
 /// A frame flipped left to right. Optics with an odd number of mirrors
 /// show the sky reversed, and a reversed sky matches no catalog: every
 /// triangle in it is the mirror image of a real one, which the handedness
