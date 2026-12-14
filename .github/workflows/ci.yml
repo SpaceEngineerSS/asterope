@@ -97,7 +97,7 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
       - run: cargo miri test -p asterope-ffi --features asterope-core/soft-float --test in_place small
-      - run: cargo miri test -p asterope-core --features soft-float --lib -- catalog::tests preprocess::
+      - run: 'cargo miri test -p asterope-core --features soft-float --lib -- catalog::tests preprocess::'
 
   audit:
     name: dependencies without known vulnerabilities
