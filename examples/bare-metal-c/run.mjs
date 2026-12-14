@@ -89,4 +89,8 @@ if (run.error) {
 process.stdout.write(run.stdout);
 process.stderr.write(run.stderr);
 const equal = [...run.stdout.matchAll(/bits equal: true/g)].length;
-process.exit(run.status === 0 && equal === frames ? 0 : 1);
+if (run.status !== 0 || equal !== frames) {
+  console.error(`emulator status ${run.status}, signal ${run.signal}; ${equal} of ${frames} frames with equal bits`);
+  process.exit(1);
+}
+

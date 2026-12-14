@@ -30,8 +30,10 @@ void console_number(uint32_t value) {
 }
 
 static void leave(uint32_t code) {
-    const uint32_t block[2] = {0x20026, code}; /* ADP_Stopped_ApplicationExit */
-    semihost(0x20, block);                     /* SYS_EXIT_EXTENDED */
+    /* SYS_EXIT with the reason in the register, which is all a 32-bit
+     * target can pass: ADP_Stopped_ApplicationExit ends the emulator with
+     * status 0, ADP_Stopped_RunTimeErrorUnknown with status 1. */
+    semihost(0x18, (const void *)(uintptr_t)(code == 0 ? 0x20026u : 0x20023u));
     for (;;) {
     }
 }
