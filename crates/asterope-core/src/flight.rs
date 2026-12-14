@@ -95,6 +95,10 @@ pub struct GyroAiding {
     /// A fix that disagrees with the gyro this many times in a row is
     /// believed after all, and the filter starts again from it.
     pub rejections_before_restart: u32,
+    /// Give the filter the whole covariance of a star fix instead of its
+    /// three sigmas. Off by default, which keeps the results of earlier
+    /// versions to the bit.
+    pub full_covariance: bool,
 }
 
 impl GyroAiding {
@@ -104,6 +108,7 @@ impl GyroAiding {
             row_time: 0.0,
             gate: 30.0,
             rejections_before_restart: 5,
+            full_covariance: false,
         }
     }
 }
@@ -536,11 +541,23 @@ impl<'a> StarTracker<'a> {
                 |s| Vec3::new(s.about_x, s.about_y, s.about_boresight),
             );
             let variance = |s: f64| s.max(FIX_SIGMA_FLOOR) * s.max(FIX_SIGMA_FLOOR);
-            let covariance = Mat3::diagonal(Vec3::new(
+            let diagonal = Mat3::diagonal(Vec3::new(
                 variance(sigma.x),
                 variance(sigma.y),
                 variance(sigma.z),
             ));
+            let floor = FIX_SIGMA_FLOOR * FIX_SIGMA_FLOOR;
+            let covariance = match solution.covariance {
+                // The floor is added where the three sigmas are raised to it.
+                Some(whole) if aided.settings.full_covariance => {
+                    whole.add(&Mat3::diagonal(Vec3::new(
+                        (floor - whole.r0.x).max(0.0),
+                        (floor - whole.r1.y).max(0.0),
+                        (floor - whole.r2.z).max(0.0),
+                    )))
+                }
+                _ => diagonal,
+            };
             let start = |q: Quat| {
                 AttitudeFilter::new(
                     q,
@@ -621,6 +638,44 @@ impl<'a> StarTracker<'a> {
             fit: update.fit,
             detections,
             body_rate: self.tracker.rate(),
+        })
+    }
+
+    /// [`StarTracker::update_in`] for a frame whose attitude and rate are
+    /// predicted from elsewhere, as another camera on the same body gives
+    /// them: solved from the prediction when the stars are where it says,
+    /// by a search at once when they are not.
+    pub(crate) fn update_from_in(
+        &mut self,
+        pixels: &[u16],
+        attitude: Quat,
+        rate: Vec3,
+        scratch: &mut Scratch,
+    ) -> Result<FlightFix, AsteropeError> {
+        detect_in(&self.frame(pixels)?, &self.solver.detect, scratch)?;
+        let detections = scratch.detections().len();
+        self.tracker.prime(attitude, rate);
+        let track = TrackConfig {
+            max_misses: 0,
+            ..self.track
+        };
+        let scene = TrackScene {
+            camera: &self.camera,
+            index: (&self.index).into(),
+            catalog: &self.catalog,
+            config: &self.solver,
+            track: &track,
+        };
+        let update = self.tracker.update_in(&scene, 0.0, scratch)?;
+        if let Some(fit) = &update.fit {
+            // A step of no duration measures no rate; the given one stands.
+            self.tracker.prime(fit.q, rate);
+        }
+        Ok(FlightFix {
+            event: update.event,
+            fit: update.fit,
+            detections,
+            body_rate: rate,
         })
     }
 

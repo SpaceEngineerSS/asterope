@@ -86,12 +86,13 @@ under a TypeScript and React interface. Nothing leaves the browser.
 | Attitude | QUEST, Davenport q-method and an SVD solution of Wahba's problem; stars weighted by centroid accuracy, with robust weights against spoiled centroids |
 | Tracking | Prediction from the measured body rate, windowed association, a pattern search as second opinion on doubtful frames |
 | Gyro fusion | Multiplicative extended Kalman filter, six states: attitude error and gyro bias; it carries the attitude through frames without stars |
-| Trailed stars | Centroid along the trail, referred to the middle of the exposure; rolling-shutter correction from a known rate |
+| Several heads | Up to four cameras joined star by star in one Wahba problem, with a full covariance; a head that disagrees is left out. An extended filter also estimates gyro scale factors and the mounting of the further heads |
+| Trailed stars | Centroid along the trail, referred to the middle of the exposure; a matched filter that gathers long trails before detection; rolling-shutter correction from a known rate |
 | Video | Catalog-free registration of consecutive frames, resampling and averaging |
 | Camera model | Pinhole or equidistant lens with Brown-Conrady distortion; both are searched when the lens is unknown |
 | Calibration | Focal length, principal point and distortion from several solved frames, with uncertainties |
 | Corrections | Proper motion, stellar aberration, atmospheric refraction for cameras on the ground |
-| Sky and orbit | Low-precision positions of the Sun, the Moon and the planets; a circular orbit with nodal regression, eclipse and exclusion angles |
+| Sky and orbit | Low-precision positions of the Sun, the Moon and the planets; a circular orbit with nodal regression, eclipse and exclusion angles; two-line element sets and SGP4 for near-Earth orbits |
 
 `docs/algorithms.md` describes each step and its references.
 `docs/error-budget.md` lists what moves a reported attitude, term by term.
@@ -113,9 +114,9 @@ Every figure below is produced by a test in this repository;
 | Real meteor camera, 54 degree lens | 8 of 9 frames (one overcast); center declination 8.51 against 8.52 degrees, scale 24.0 against 24.03 px per degree |
 | Real star tracker test frames, 11 degree field (ESA) | 8 of 8; the same field of view to 0.02 degrees on every frame |
 | Onboard index, 558 kB, searched in place | 99.62 % (interval 99.48-99.73 %), 0 false positives |
-| Flash on a Cortex-M7 | 71 kB code, 704 kB index and catalog |
-| Heap per 1024 x 1024 frame | 669 kB peak, about 20 allocations |
-| The same frame in lent memory, no allocator | 1 365 kB lent once, 0 allocations, the same bits |
+| Flash on a Cortex-M7 | 72 kB code, 704 kB index and catalog |
+| Heap per 1024 x 1024 frame | 670 kB peak, about 20 allocations |
+| The same frame in lent memory, no allocator | 1 366 kB lent once, 0 allocations, the same bits |
 | Aberration at 34 km/s | 17.4″ error uncorrected, 0.8″ corrected |
 | Stacking 8 frames, 6 ms exposure | locks on 12 of 24 sequences against 4 of 24 single frames |
 | Design prediction against the simulator, five cameras | star counts within 8 %, lock rate within 6 points, accuracy across the boresight within 35 % |
@@ -130,6 +131,10 @@ Every figure below is produced by a test in this repository;
 | Gyro filter consistency | NEES 6.00 for 6 states, NIS 2.99 for 3 |
 | Gyro beside the camera, a third of the frames without stars | attitude on 300 of 300 frames against 200; error across the boresight 1.3″ RMS against 11.8″ |
 | Trailed stars kept, 2 degrees a second at 0.1 s | 98.7 % lock against 1.3 % when trails are rejected |
+| Trails gathered before detection, 3 degrees a second at 0.1 s | 97.5 % lock with the rate known, 96.8 % with it read off the frame, against 85.2 % for trails kept as they are (1 000 frames each) |
+| Two and three heads at right angles, 1 000 attitudes each | 0.32″ and 0.21″ median about the worst body axis, where one head has 3.28″ about its boresight; none over 0.1 degrees off |
+| Extended filter consistency, 200 runs | NEES 14.97 for 15 states, NIS 3.00 for 3 |
+| SGP4 against the published positions | 9 near-Earth objects, 158 states, the last printed digit (0.00001 m) |
 | A revolution at 550 km, looking away from the Earth | stars 82.8 % of the time, attitude 97.9 % with the gyro; longest gap 640 s |
 | A million fields without a sky, and a million with one | no attitude for the first; none over 0.1 degrees off for the second (upper bound 3.7e-6 each) |
 | The flight path on an emulated Cortex-M7 (QEMU) | the same quaternion bits as the desktop; 44 million instructions a frame, or 40 million without an allocator, in Rust and from C firmware |
@@ -171,7 +176,14 @@ line; a narrow nebula field and a 2 degree field do not.
   seconds to give up on a frame that cannot be solved.
 - Bright nebulosity dominating a narrow field defeats the pattern search.
 - Trailed stars are rejected unless `trails` is set. With it, at a 0.1 s
-  exposure, 98.7 % of frames lock at 2 degrees a second and 62 % at 4.
+  exposure, 98.7 % of frames lock at 2 degrees a second and 62 % at 4;
+  with the trails gathered first, 95 % at 4 and 73 % at 6, less
+  accurately. The gathering is a step the caller runs, for rates across
+  the boresight.
+- Several heads are joined in the core library only, on simulated frames
+  with exact mountings.
+- SGP4 propagates near-Earth orbits only; periods of 225 minutes or more
+  are refused.
 - Under extreme degradation (2 % hot pixels, PSF sigma above 4 px) occasional
   false locks occur; the false-lock bounds are for the baseline only.
 - Stray light is a phenomenological gradient, not a ray-traced baffle model,
@@ -234,8 +246,9 @@ npx playwright test --project chromium           # one engine; PW_CHANNEL=msedge
 ```
 crates/asterope-core   no_std core: math, catalog, camera, detection, pair
                       index, pattern table, identification, attitude, tracking, gyro
-                      filter, stacking, calibration, aberration, refraction,
-                      Sun, Moon and planets, orbit, design; the StarTracker
+                      filters, several heads, trails, stacking, calibration,
+                      aberration, refraction, Sun, Moon and planets, orbit,
+                      two-line elements and SGP4, design; the StarTracker
                       object; simulator and validation suites as features
 crates/asterope-catalog the built-in catalog: 8 870 Hipparcos stars to V 6.5, 213 kB
 crates/asterope-io     no_std FITS reader and writer
@@ -266,6 +279,8 @@ entry point and expect error values, never a panic.
   field of view, and on a real narrow-field frame.
 - A real video and real tracker frames with motion in the test set.
 - Frames and timing from hardware: a detector, a microcontroller.
+- The deep-space half of SGP4, and heads and orbits in the command line,
+  the C and Python interfaces and the workbench.
 - Elliptical orbits and a stray-light model with a baffle.
 - Recording a sequence as video in Safari, which writes MP4 where the
   recorder here writes WebM.

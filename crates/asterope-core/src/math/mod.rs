@@ -90,6 +90,11 @@ pub fn erf(x: f64) -> f64 {
 pub fn hypot(x: f64, y: f64) -> f64 {
     libm::hypot(x, y)
 }
+/// Remainder of `x / y` with the sign of `x`.
+#[inline]
+pub fn fmod(x: f64, y: f64) -> f64 {
+    libm::fmod(x, y)
+}
 #[inline]
 pub fn lgamma(x: f64) -> f64 {
     libm::lgamma(x)

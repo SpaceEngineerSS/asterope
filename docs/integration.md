@@ -187,12 +187,17 @@ section 7):
 
 | | 1024 x 1024 frame, on the heap | in lent memory |
 |---|---|---|
-| Code, Cortex-M7, size-optimized | 71 kB | 71 kB |
+| Code, Cortex-M7, size-optimized | 72 kB | 72 kB |
 | Index and catalog in read-only storage | 558 kB + 142 kB | 558 kB + 142 kB |
 | Catalog decoded on the heap, once | 426 kB | none: read in place |
-| Working memory per frame | 669 kB at the peak (detection); 54 kB (identification); 23 kB (tracking step) | 1 365 kB, lent once |
+| Working memory per frame | 670 kB at the peak (detection); 54 kB (identification); 23 kB (tracking step) | 1 366 kB, lent once |
 | Allocations per frame | about 20 | none |
+| Stack, on an emulated Cortex-M7 | 14.2 kB | 10.5 kB |
 | Frame buffer (yours) | 2 097 kB | 2 097 kB |
+
+The stack was 11.0 and 8.9 kB before a solved attitude carried its whole
+covariance and a detection the extent of its trail; a tracker with one
+head pays the difference as well.
 
 The lent memory is larger than the heap's peak because it is sized for the
 worst frame the settings allow and not for a frame of the sky
@@ -299,6 +304,107 @@ Measured on a simulated sequence in which a third of the frames show no
 stars: an attitude on 300 of 300 frames against 200, an error across the
 boresight of 1.3 arcseconds RMS against 11.8, and a bias of 97 deg/h known
 to 4 deg/h at the end (`docs/validation.md`, section 17).
+
+## Several heads
+
+One camera knows the turn about its boresight about ten times worse than
+the other two axes. Two or three heads looking different ways, joined
+star by star, know all three alike (`docs/validation.md`, section 29).
+
+```rust
+use asterope_core::multihead::{Head, HeadStatus, MultiHeadTracker};
+
+let mut heads = MultiHeadTracker::<2>::new([
+    Head { tracker: first, mount: first_mount, exclusion },
+    Head { tracker: second, mount: second_mount, exclusion },
+])?;
+
+// each frame as it comes, with the time it was taken (any common clock):
+heads.observe_in(0, first_frame, t0, &mut scratch)?;
+heads.observe_in(1, second_frame, t1, &mut scratch)?;
+// then one attitude, at the time asked for:
+let fix = heads.fuse(t0);
+// fix.attitude     ICRS to body, scalar last and not negative
+// fix.covariance   of the error rotation about the body axes, rad^2
+// fix.heads        Used, Blinded, Rejected, NoLock or Idle for each head
+```
+
+- `mount` is the rotation from a head's sensor axes to the body axes, as
+  a quaternion. It is taken as exact unless `MultiHeadConfig::mount_sigma`
+  says otherwise; an error in it goes straight into the attitude.
+- Each `StarTracker` is an ordinary one, with its own camera, catalog and
+  index, and `observe_in` needs the working memory that tracker asks for.
+  Heads with the same camera can share one scratch.
+- The heads need not expose together. Their stars are carried to the time
+  of the attitude by the body rate between the last two attitudes, taken
+  as constant, so the first two attitudes use only the frames nearest the
+  time asked for.
+- A head inside an exclusion angle is the caller's to name:
+  `heads.blinders(attitude, position_km, jd_tt)` says which body blinds
+  which head, and `heads.blind(i)` leaves that head out.
+- A head whose own solution disagrees with the others is reported
+  `Rejected` and searches again. With two heads the disagreement is
+  settled by the attitude predicted from the frames before, and on the
+  very first frame by the number of stars.
+
+`heads.head_fix(i)` is what head `i` alone made of its frame, in body
+axes with its whole covariance: the star fix
+`filterx::AttitudeFilterX::update(i, attitude, &covariance, gate)` takes.
+That filter estimates, beside the attitude and the gyro bias, the gyro's
+scale factors and the mounting of every head after the first, each only
+when its starting uncertainty is given (`FilterStart`). The first head
+defines the body axes.
+
+## Fast turns
+
+At more than about 2 degrees a second and a 0.1 s exposure, stars are
+trails too faint to find pixel by pixel. With the rate known, gather them
+first:
+
+```rust
+use asterope_core::streak::{matched_filter, trail_at_boresight};
+
+let trail = trail_at_boresight(&camera, rate, exposure);   // pixels
+let gain = matched_filter(&frame, trail, &mut gathered)?;  // a second frame buffer
+// then solve `gathered` with DetectConfig { trails: true, .. }, the
+// saturation level multiplied by `gain` and `max_area` raised to about
+// sixteen times the trail's length.
+```
+
+Gathering trades accuracy for locks. Measured at 3 degrees a second on
+1 000 simulated frames: 97.5 % lock against 85.2 % for trails kept as
+they are, with a median error across the boresight of 5.8 arcseconds
+against 3.6, and one of the 1 000 solutions more than 0.1 degrees from
+the truth. That one, like those of section 18, is the right stars fitted
+badly: no solution of the 15 000 in the test is more than 2 degrees off.
+Below 2 degrees a second, keep the trails as they are.
+
+`gathered` is a buffer the size of the frame. Without a rate,
+`streak::common_trail(detections)` reads the trail off the drawn-out
+detections of a first pass with `trails: true`. Trails from 3 to 64
+pixels are gathered; this is for rates across the boresight
+(`docs/validation.md`, section 31).
+
+## Where a satellite is
+
+```rust
+use asterope_core::sgp4::{teme_to_j2000, Sgp4};
+use asterope_core::tle::Tle;
+
+let tle = Tle::parse(line1, line2)?;          // both checksums must agree
+let model = Sgp4::new(&tle)?;                 // near-Earth orbits only
+let state = model.propagate(minutes_since_epoch)?;   // km and km/s, TEME
+let position = teme_to_j2000(jd).mul_vec(state.position);
+```
+
+The heads, the extended filter, the trail filter and the orbit model
+are in the Rust core only for now: the command line, the C and Python
+interfaces and the workbench do not reach them.
+
+Periods of 225 minutes or more are refused (`DeepSpaceUnsupported`): the
+deep-space half of the model is not here. The result is only as good as
+the element set: Vallado et al. (2006) put that at about a kilometre at
+the epoch, growing by one to three a day. Nothing here measured it.
 
 ## On the ground
 
@@ -445,8 +551,11 @@ sensor before acting on a single frame.
   patterns, column noise, field-dependent blur, coma, a rolling shutter,
   nonlinearity and blooming at chosen levels; none was fitted to a real
   detector, and ghosts and baffles are not modelled.
-- The gyro filter has only seen the simulator's gyro, which has white noise
-  and a wandering bias and no scale-factor error or misalignment.
+- The gyro filters have only seen simulated gyros. The extended one was
+  checked against a gyro with scale factors and heads with drifting
+  mountings drawn from the model it assumes itself.
+- Several heads were joined on simulated frames with exact mountings.
+  Nothing was tried with two real cameras.
 - The lost-in-space statistics are for the reference camera and the
   simulated disturbances. Run the validation for your own camera.
 - There is no radiation analysis and no timing on a processor. The

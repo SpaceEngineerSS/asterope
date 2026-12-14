@@ -1392,6 +1392,71 @@ pub fn pattern_parity_digest() -> EngineResult<String> {
     Ok(format!("{hash:016x}"))
 }
 
+/// Hex digest of an element set propagated with SGP4 and of the rotation
+/// of its frame to J2000; `data/parity/sgp4.txt` holds the value every
+/// build must give.
+pub fn sgp4_parity_digest() -> EngineResult<String> {
+    asterope_core::parity::sgp4_digest()
+        .map(|digest| format!("{digest:016x}"))
+        .map_err(|error| error.to_string())
+}
+
+/// Hex digest of two heads joined into one attitude, of the extended
+/// attitude filter fed with them, and of the trail filter, on the two
+/// frames the emulated processor is given; `data/parity/multihead.txt`
+/// holds the value every build must give.
+pub fn multihead_parity_digest() -> EngineResult<String> {
+    use asterope_core::index::PatternIndex;
+    use asterope_core::scratch::Scratch;
+
+    let fail = |error: asterope_core::AsteropeError| error.to_string();
+    let sky = Catalog::parse(asterope_catalog::HIP65).map_err(fail)?;
+    let faintest = sky.stars().get(5922).map_or(0.0, |star| star.mag);
+    let catalog = sky.brighter_than(faintest);
+    let camera = Camera::from_fov(1024, 1024, 14.0 * DEG).map_err(fail)?;
+    let table = PatternIndex::for_camera(&catalog, &camera).map_err(fail)?;
+
+    let rate = Vec3::new(0.2 * DEG, -0.1 * DEG, 0.3 * DEG);
+    let mut attitude = Quat::from_matrix(&attitude_from_radec_roll(RaDecRoll {
+        ra: 83.8 * DEG,
+        dec: -5.4 * DEG,
+        roll: 12.0 * DEG,
+    }))
+    .ok_or("no attitude")?;
+    let mut frames = Vec::new();
+    for frame in 0..2u64 {
+        let sensor = SensorModel {
+            body_rate: rate,
+            ..SensorModel::default()
+        };
+        let image = simulate(
+            sky.stars(),
+            &attitude.to_matrix(),
+            &camera,
+            &sensor,
+            40 + frame,
+        )
+        .map_err(fail)?;
+        attitude = propagate(attitude, rate, 0.2);
+        frames.push(image.pixels);
+    }
+    let [first, second] = frames.as_slice() else {
+        return Err("no frames".into());
+    };
+    let mut scratch = Scratch::growing();
+    asterope_core::parity::fusion_digest(
+        camera,
+        &catalog.encode(),
+        table.as_bytes(),
+        [first, second],
+        rate,
+        0.2,
+        &mut scratch,
+    )
+    .map(|digest| format!("{digest:016x}"))
+    .map_err(fail)
+}
+
 pub fn default_sensor() -> Vec<f64> {
     let mut values = sensor_to(&SensorModel::default());
     put(&mut values, SENSOR_HOT_PIXEL_SEED, 1.0);
@@ -1612,6 +1677,18 @@ mod tests {
             digest,
             include_str!("../../../data/parity/pattern.txt").trim()
         );
+    }
+
+    #[test]
+    fn multihead_and_sgp4_digests_match_the_recorded_values() {
+        let fused = multihead_parity_digest().unwrap();
+        let orbit = sgp4_parity_digest().unwrap();
+        println!("multihead digest {fused}, sgp4 digest {orbit}");
+        assert_eq!(
+            fused,
+            include_str!("../../../data/parity/multihead.txt").trim()
+        );
+        assert_eq!(orbit, include_str!("../../../data/parity/sgp4.txt").trim());
     }
 
     #[test]

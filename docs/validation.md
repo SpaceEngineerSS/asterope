@@ -210,9 +210,9 @@ shipped profile. The frame buffer belongs to the caller and is not counted.
 
 | Frame | Frame buffer | Index, read in place | Detection, peak heap | Identification, peak heap | Tracking step, peak heap | Sum of all allocations in a search frame |
 |---|---|---|---|---|---|---|
-| 512 x 512 | 524 kB | 0 (558 kB of read-only storage) | 334 kB | 57 kB | 25 kB | 502 kB |
-| 1024 x 1024 | 2 097 kB | 0 | 669 kB | 54 kB | 23 kB | 936 kB |
-| 2048 x 2048 | 8 389 kB | 0 | 2 636 kB | 50 kB | 23 kB | 3 533 kB |
+| 512 x 512 | 524 kB | 0 (558 kB of read-only storage) | 335 kB | 57 kB | 25 kB | 504 kB |
+| 1024 x 1024 | 2 097 kB | 0 | 670 kB | 54 kB | 23 kB | 938 kB |
+| 2048 x 2048 | 8 389 kB | 0 | 2 637 kB | 50 kB | 23 kB | 3 535 kB |
 
 The decoded catalog stays on the heap: 72 bytes per star, 426 kB for the
 shipped 5 923-star catalog. Detection makes about 20 allocations per frame.
@@ -230,7 +230,7 @@ shipped index and catalog in read-only data:
 
 | Target | Code | Read-only data | Flash |
 |---|---|---|---|
-| `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `opt-level = "s"` | 71 kB | 704 kB | 776 kB |
+| `thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, `opt-level = "s"` | 72 kB | 704 kB | 776 kB |
 | `riscv32imac-unknown-none-elf` (software floating point) | 113 kB | 711 kB | 825 kB |
 
 These are link results. The same code runs on an emulated Cortex-M7
@@ -633,15 +633,20 @@ same frame:
 
 | Frame | Event | Same bits as the build machine | Instructions | Heap in use, peak | Stack in use, peak |
 |---|---|---|---|---|---|
-| 0 | acquired | yes | 43.6 million | 925 kB | 11.0 kB |
-| 1 | tracked | yes | 43.5 million | 898 kB | 11.0 kB |
+| 0 | acquired | yes | 43.6 million | 926 kB | 14.2 kB |
+| 1 | tracked | yes | 43.5 million | 899 kB | 14.2 kB |
+
+The stack figures were 11.0 kB here and 8.9 kB in the table below before
+a solved attitude carried its whole covariance and a detection the extent
+of its trail (sections 29 to 31); they are 14.2 kB and 10.5 kB now. A
+tracker with one head pays that whether or not it uses either.
 
 So the result on a 32-bit Arm core with hardware doubles is the same, bit
 for bit, as on the desktop, as it is in WebAssembly. A tracked frame costs
 as much as an acquired one, because nearly all of a frame is detection. The
 heap figure is for the example's frame arena, which frees nothing until the
 frame is done and so holds the sum of a frame's allocations; a heap that
-frees needs 669 kB (suite 7).
+frees needs 670 kB (suite 7).
 
 The same image built without an allocator (`node run.mjs --lent`) makes
 the tracker through the C interface in a buffer set aside at link time and
@@ -649,10 +654,10 @@ reads the catalog and the index where they lie:
 
 | Frame | Event | Same bits as the build machine | Instructions | Heap | Stack in use, peak |
 |---|---|---|---|---|---|
-| 0 | acquired | yes | 40.0 million | none | 8.9 kB |
-| 1 | tracked | yes | 39.9 million | none | 8.9 kB |
+| 0 | acquired | yes | 40.1 million | none | 10.5 kB |
+| 1 | tracked | yes | 40.0 million | none | 10.5 kB |
 
-The tracker and all its working memory take 1 366 kB of the buffer. Looking
+The tracker and all its working memory take 1 368 kB of the buffer. Looking
 over the 700 kB of tables for changed bits (section 26) takes 6.0 million
 instructions.
 
@@ -661,6 +666,14 @@ through a table of four-star patterns for the same catalog (221 kB, built
 on the build machine, section 28), in lent memory. A frame takes 42.7
 million instructions, and the digest of the two attitudes is the recorded
 one (`data/parity/pattern.txt`), the same as natively and in WebAssembly.
+
+Last, the image joins the two frames as two heads, feeds the extended
+filter with what each head found, runs the trail filter on a corner of
+the first frame, and propagates an orbit from its element set (sections
+29 to 32; `asterope_core::parity`). Both digests are the recorded ones
+(`data/parity/multihead.txt`, `data/parity/sgp4.txt`), as they are
+natively and in WebAssembly. Reading the element set, five positions over
+a day and the rotation to J2000 take 51 thousand instructions together.
 
 In 0.1.0 a frame took 112.9 million instructions. `node run.mjs --stages`
 counts the parts of a frame. "Before" is this version with its working
@@ -807,14 +820,14 @@ Detection is different. Its time and memory follow what is in the frame:
 
 | Frame, 1024 x 1024 | Frames | Blobs at most | Time, worst | Heap, peak |
 |---|---|---|---|---|
-| The sky | 40 | 2 676 | 4.6 ms | 669 kB |
-| the same with 0.1 % hot pixels and 5 particle tracks | 12 | 3 613 | 5.5 ms | 669 kB |
+| The sky | 40 | 2 676 | 4.6 ms | 670 kB |
+| the same with 0.1 % hot pixels and 5 particle tracks | 12 | 3 613 | 5.5 ms | 670 kB |
 | 2 % hot pixels and 1 000 particle tracks | 12 | 20 920 | 13.8 ms | 5 142 kB |
 | 10 000 stars on a grid | 1 | 10 404 | 21.6 ms | 5 142 kB |
 | Every pixel at random, 0 to 4 095 | 6 | 0 | 5.7 ms | 30 kB |
 | Saturated everywhere | 1 | 0 | 5.2 ms | 30 kB |
 
-So the 669 kB of section 7 is what a frame of the sky needs, and it is
+So the 670 kB of section 7 is what a frame of the sky needs, and it is
 not a bound: the detector keeps a record of about 100 bytes for every run
 of bright pixels in a row, and a frame full of hot pixels has many. The
 time goes with the number of blobs that pass the shape tests and get a
@@ -828,8 +841,8 @@ with an error before any more memory is taken. Set to 8 192:
 
 | Frame | Outcome | Time, worst | Heap, peak |
 |---|---|---|---|
-| The sky | as before | 4.1 ms | 669 kB |
-| the same with 0.1 % hot pixels and 5 particle tracks | as before | 3.5 ms | 669 kB |
+| The sky | as before | 4.1 ms | 670 kB |
+| the same with 0.1 % hot pixels and 5 particle tracks | as before | 3.5 ms | 670 kB |
 | 2 % hot pixels and 1 000 particle tracks | refused | 4.9 ms | 1 787 kB |
 | 10 000 stars on a grid | refused | 3.0 ms | 1 787 kB |
 
@@ -854,9 +867,9 @@ and search again.
 
 | Frame | Working memory lent | Allocations per frame | Same bits as the tracker on the heap |
 |---|---|---|---|
-| 512 x 512 | 1 325 kB | 0 | yes |
-| 1024 x 1024 | 1 365 kB | 0 | yes |
-| 2048 x 2048 | 4 022 kB | 0 | yes |
+| 512 x 512 | 1 326 kB | 0 | yes |
+| 1024 x 1024 | 1 366 kB | 0 | yes |
+| 2048 x 2048 | 4 023 kB | 0 | yes |
 
 "Same bits" is the event, the quaternion, the residual, the acceptance
 bound and every matched star of every frame. The same holds with the
@@ -990,12 +1003,184 @@ workbench, the unknown-field search and the calibration still build pair
 indexes; the table is used when a tracker or the command line is given
 one.
 
+## 29. Two and three heads
+
+`tests/multi_head.rs` puts one, two and three of the reference cameras (14
+degrees, 1024 x 1024) on one body with their boresights along the body's
+z, x and y axes, the shipped onboard catalog and index in each, and joins
+them as `docs/algorithms.md` describes. 1 000 random attitudes, every head
+solving its own simulated frame by a search, in lent memory:
+
+| Heads | Solved | Over 0.1° off | Median error about the body's x, y, z | Squared error weighed by the reported covariance, mean |
+|---|---|---|---|---|
+| 1 | 994 of 1 000 | 0 | 0.31″, 0.29″, 3.28″ | 2.71 |
+| 2 | 1 000 of 1 000 | 0 | 0.32″, 0.21″, 0.32″ | 2.96 |
+| 3 | 1 000 of 1 000 | 0 | 0.21″, 0.20″, 0.20″ | 2.78 |
+
+One head knows the turn about its boresight, here the body's z axis, ten
+times worse than the other two. A second head at right angles brings every
+axis under 0.4 arcseconds and a third to 0.2. The last column would be 3
+for a covariance that states the error exactly; the reported one is a
+little pessimistic.
+
+With three heads and 200 attitudes, one head failing in each of three
+ways:
+
+| Case | Attitudes solved | Median error | Worst | Over 0.1° off |
+|---|---|---|---|---|
+| One head blinded | 200 of 200 | 0.64″ | 1.60″ | 0 |
+| One head sees no stars | 200 of 200 | 0.60″ | 2.32″ | 0 |
+| One head solves the frame of a body turned by 2° | 200 of 200 | 0.60″ | 3.21″ | 0 |
+
+In the third case the head's own solution is a good one of the wrong
+attitude; it was reported `Rejected` 200 times of 200 and the other two
+gave the attitude. The errors are the lengths of the error rotations, so
+they compare with the root of the sum of squares of a row above.
+
+Two heads cannot say which of them is wrong. `two_heads_side_with_the_prediction`
+follows a body turning at 0.1°/s with two heads, the second exposing 40
+ms after the first, and at one frame gives the second head a sky half a
+degree away. That frame came out `[Used, Rejected]`, sided with the
+attitude predicted from the frames before, and the rest `[Used, Used]`
+with errors of 1.1 to 2.4 arcseconds against a reported sigma of 1.7 to
+1.9 (that field has 16 stars in the first head). The first two frames
+are solved from the first head alone, since without two attitudes there
+is no rate to carry the later exposure back by.
+
+How often heads are blinded together is geometry.
+`heads_looking_apart_are_blind_together_less_often` in
+`tests/orbit_availability.rs` carries three heads for a year around the
+orbit of section 19 (550 km, 53 degrees), the body keeping to the orbit
+and each head tilted 45 degrees up from the horizon, with the exclusion
+angles of that section, sampled every minute:
+
+| Heads | Clear of the Sun, the Earth and the Moon |
+|---|---|
+| Toward one side of the orbit | 90.66 % |
+| Toward the other side | 89.24 % |
+| Backward | 90.40 % |
+| Either of the two sides | 99.94 % |
+| Any of the three | 99.99 %, the longest time with none 240 s |
+
+The mountings are exact in these tests and the frames are simulated. The
+rate between two exposures is taken as constant.
+
+## 30. The filter with scale factors and mountings
+
+`tests/filter_consistency.rs` asks whether `AttitudeFilterX` is as sure
+of itself as it should be. 200 runs of 300 seconds, every random
+quantity drawn afresh: gyro readings every 0.1 s with white noise, a
+walking bias and scale factors drawn at 1 000 parts per million, a body
+slewing along three sines of different periods, and a star fix from each
+head every second, with a covariance ten times larger about that head's
+boresight than across it (0.5 and 5 arcseconds). The second head's
+boresight is tilted so that its covariance has terms off the diagonal.
+Mountings start 60 arcseconds off and walk as a structure that bends.
+
+The error at the end of a run weighed by the filter's covariance (NEES)
+averages the number of states for a consistent filter, and a fix's
+residual weighed by its predicted covariance (NIS) averages 3; the
+intervals are those the averages of a consistent filter fall in 95 times
+of 100. NIS is over the fixes of the last 20 seconds of every run.
+
+| Case | States | Mean NEES | 95 % interval | Mean NIS | 95 % interval |
+|---|---|---|---|---|---|
+| One head | 6 | 6.24 | 5.52 to 6.48 | 2.93 | 2.92 to 3.08 |
+| One head, scale factors, slews of 1°/s | 9 | 8.78 | 8.41 to 9.59 | 3.04 | 2.92 to 3.08 |
+| Three heads, mountings drifting | 12 | 11.80 | 11.32 to 12.68 | 3.00 | 2.96 to 3.04 |
+| Three heads, mountings, scale factors, slews | 15 | 14.97 | 14.24 to 15.76 | 3.00 | 2.96 to 3.04 |
+
+All eight averages are inside. Two more checks:
+
+- *What is not seen is not learned.* A body at rest for 300 s with three
+  heads of which the third never reports: the scale factor sigma stayed at
+  1.000e-3, the silent head's mounting went from 60.0 to 60.3 arcseconds
+  (its walk), and the reporting head's came down to 0.9. The same body
+  slewing at 1°/s brought the scale factor sigma to 1.6e-5.
+- *With nothing extra asked for* the filter follows the six-state one of
+  section 17 through 600 steps to rounding: attitudes 0 apart at the
+  precision printed, biases 5e-20 rad/s apart.
+
+The gyro and the fixes are drawn from the model the filter assumes. That
+shows the arithmetic is right and says nothing about a real gyro or a
+real structure.
+
+## 31. Trails gathered before detection
+
+Section 18 keeps trails as they lie and loses the faint stars as the
+trails grow. `streak::matched_filter` adds the pixels up along the motion
+first (`docs/algorithms.md`). `gathering_trails_before_detection_finds_more_stars`
+in `tests/star_trails.rs` solves the same frames three ways: trails kept
+as in section 18; gathered along the trail the true body rate gives; and
+gathered along the trail the drawn-out detections of the frame itself
+agree on. 1 000 attitudes per rate, hot pixels and cosmic rays present,
+exposure 0.1 s, the rate along neither axis of the detector:
+
+| Rate across the boresight | Trail | Locks: kept / gathered, rate known / gathered, rate from the frame | Over 0.1° off | Blobs taken for stars | Cross-boresight median |
+|---|---|---|---|---|---|
+| 1°/s | 7.3 px | 100.0 % / 100.0 % / 100.0 % | 0 / 0 / 0 | 36.2 / 47.3 / 45.0 | 1.54″ / 1.77″ / 1.74″ |
+| 2°/s | 14.6 px | 98.6 % / 99.4 % / 99.3 % | 1 / 0 / 0 | 24.5 / 55.4 / 47.5 | 2.41″ / 3.18″ / 3.16″ |
+| 3°/s | 21.8 px | 85.2 % / 97.5 % / 96.8 % | 2 / 1 / 0 | 18.0 / 44.2 / 50.6 | 3.58″ / 5.83″ / 5.30″ |
+| 4°/s | 29.1 px | 61.2 % / 94.9 % / 90.1 % | 1 / 1 / 0 | 14.6 / 57.1 / 48.9 | 4.11″ / 8.08″ / 7.74″ |
+| 6°/s | 43.7 px | 21.9 % / 73.2 % / 71.0 % | 1 / 7 / 7 | 11.3 / 41.8 / 45.7 | 5.70″ / 12.53″ / 12.90″ |
+
+At 3°/s gathering takes the lock rate from 85 % to 97 %, and nearly as
+far when the trail has to be read off the frame. One of the 1 000 frames
+gathered with the known rate at 3°/s came out more than 0.1 degrees from
+the truth, so the rate of such solutions there is not zero. The test fails on any
+solution more than 2 degrees from the truth, a wrong identification, and
+there is none in the 15 000 solves. The solutions between 0.1 and 2
+degrees off are the right stars fitted badly, as in section 18; gathering
+has more of them at 6°/s (7 in 1 000) than keeping has, because it solves
+frames keeping gives up on.
+
+Gathering costs accuracy: a gathered star is twice as long as its trail
+and its center is found less sharply, 5.8 arcseconds against 3.6 at 3°/s
+on the frames each way solves. Below 2°/s keeping the trails is as good
+and more accurate. The filter is not part of `StarTracker`; the caller
+runs it and needs a second buffer the size of the frame. Rates about the
+boresight were not tried: one trail vector does not fit them.
+
+## 32. Orbits from two-line elements
+
+`tests/sgp4_verification.rs` compares the SGP4 model with the positions
+published with Vallado, Crawford, Hujsak and Kelso (2006), in the frame
+the model answers in (TEME). The set is fetched by
+`node scripts/fetch-sgp4-verification.mjs` and not kept in the
+repository; five states of one object are quoted in the test and are
+compared on every run.
+
+| What | Result |
+|---|---|
+| Near-Earth objects of the set, states compared | 9 objects, 158 states over up to 3 days |
+| Largest difference in position | 0.000007 m |
+| Largest difference in velocity | 0.0000008 m/s |
+| Deep-space objects of the set (period of 225 minutes or more) | 21, refused with `DeepSpaceUnsupported` |
+| Sets the file holds to provoke the model's own errors | 3, refused earlier, by their checksums |
+| 1 000 copies of a set with one digit changed | 1 000 refused |
+
+The published positions are printed to 1e-8 km, which is what the
+differences come to: the two implementations agree to the last digit
+printed. Most of the set is deep space, which this version does not
+propagate, and the three sets meant to make the model fail never reach
+it, so its `OrbitDecayed` paths are covered by no published case, only
+by a made-up object brought down by drag in the unit tests.
+
+The rotation from TEME to J2000 is tested apart, on the worked example
+of Vallado's textbook (6 April 2004): the published J2000 position is
+reached within 0.16 m at 10 200 km from the Earth's center, 0.003
+arcseconds. That is one date. The published value includes corrections
+to the nutation observed for that day, which a prediction does not have.
+
 ## Supporting tests
 
 | Property | Test | Result |
 |---|---|---|
 | Native and WebAssembly agree bit for bit | `parity_digest_matches_the_recorded_value`, `web/src/engine/parity.test.ts` | digest `19664654c34f4e16` on both |
 | The pattern table gives the same bits everywhere | `tests/pattern_table.rs`, `pattern_digest_matches_the_recorded_value`, `web/src/engine/parity.test.ts`, `examples/emulated` | digest `58a79687e50eb0ec` natively, in WebAssembly and on the emulated Cortex-M7 |
+| Heads, the extended filter, the trail filter and SGP4 give the same bits everywhere | `tests/parity_digests.rs`, `multihead_and_sgp4_digests_match_the_recorded_values`, `web/src/engine/parity.test.ts`, `examples/emulated` | digests `a8af0317c11f1092` and `987bef5f14872c04` natively, in WebAssembly and on the emulated Cortex-M7 |
+| Joining heads and the extended filter allocate nothing | `tests/multi_head_memory.rs` | 0 allocations over three attitudes of two heads, filter steps and a gathered frame |
+| A changed two-line element set is refused | `a_thousand_sets_with_a_changed_digit_are_refused`, `tle::tests` | 1 000 of 1 000; short, swapped and mismatched lines refused without a panic |
 | No panic on hostile input | `tests/robustness.rs`, `fits::tests::survives_corrupted_and_random_files` | 100 000 corrupted catalogs, 100 000 corrupted FITS files, 4 000 arbitrary frames, 3 000 arbitrary sensors, 20 000 degenerate Wahba problems, garbage detections |
 | k-vector range equals a brute-force scan | `index::tests::k_vector_range_matches_brute_force` | 10 000 random ranges identical |
 | Distortion round trip | `camera::tests::distortion_round_trip_is_sub_nanopixel` | < 1e-9 px |
@@ -1246,9 +1431,22 @@ take about 4 seconds on the development machine.
 - Nothing has run on flight hardware or on any microcontroller. The embedded
   build runs under an emulator (section 20), which shows the arithmetic is
   the same and says nothing about time.
-- The gyro filter has only seen the simulator's gyro: white noise, a bias
-  that walks. It has no scale error or misalignment, and no recorded gyro
-  data was used.
+- The gyro filters have only seen simulated gyros, and no recorded gyro
+  data was used. The extended filter of section 30 was fed a gyro and
+  heads drawn from the model it assumes, which checks its arithmetic and
+  nothing about a real gyro or a real structure.
+- Several heads (section 29) were joined on simulated frames with exact
+  mountings, and with a body rate that is constant between two exposures.
+  No two real cameras were tried, and the heads are not part of the
+  command line, the C or Python interfaces or the workbench.
+- The trail filter (section 31) was measured for rates across the
+  boresight on simulated frames. It is not run by `StarTracker` itself,
+  and it was not tried on a real trailed frame or for a turn about the
+  boresight.
+- SGP4 (section 32) covers near-Earth orbits only; the deep-space half is
+  not written, and 21 of the 33 published test objects are refused for
+  it. The rotation to J2000 was compared with one published example. No
+  position was compared with a tracked object.
 - The detector flaws of section 15 are models with chosen levels. None was
   fitted to a real detector.
 - No raw real-time video of the night sky has been solved. The real frames

@@ -36,6 +36,32 @@ emulated Cortex-M7.
   lock in either. `index::Index` is either kind of index, and
   `StarTracker`, `solve_frame`, `lis::identify_with` and the C and Python
   interfaces take both. `asterope build-index --patterns` writes one.
+- `multihead::MultiHeadTracker`: up to four heads on one body joined star
+  by star into one attitude with a full covariance, in lent memory. Two
+  heads at right angles give 0.32 arcseconds about the worst body axis and
+  three give 0.21, where one head has 3.28 about its boresight. A head
+  whose solution disagrees with the others is left out, and heads that
+  expose at different times are carried to one instant by the body rate.
+- `filterx::AttitudeFilterX`: the attitude filter with gyro scale factors
+  and the mounting of the further heads as optional states, taking star
+  fixes with their whole covariance. `filter::AttitudeFilter` is unchanged
+  and gives the bits it gave. `GyroAiding::full_covariance` gives the
+  six-state filter the whole covariance of a fix as well; off by default.
+- `streak::matched_filter` gathers star trails along the motion before
+  detection, from a known rate (`trail_at_boresight`) or from the trails
+  of the frame (`common_trail`): at 3 degrees a second and 0.1 s, 97.5 %
+  and 96.8 % of frames lock against 85.2 %.
+- `tle::Tle` reads two-line element sets and refuses one whose checksum
+  does not agree; `sgp4::Sgp4` propagates near-Earth orbits, to the last
+  printed digit of the published verification positions, and
+  `sgp4::teme_to_j2000` turns the result to J2000. Periods of 225 minutes
+  or more are refused.
+- `asterope_core::parity` holds the computations whose bits are recorded
+  under `data/parity/`; the two new digests agree natively, in
+  WebAssembly and on the emulated Cortex-M7.
+- `Fit` and `Solution` carry the whole covariance of the attitude
+  (`covariance`), and a detection the extent of its trail
+  (`BlobShape::trail`).
 - `DetectConfig::flight` and `SolverConfig::flight`: settings that bound
   the working memory.
 - `preprocess::Preprocess`: a dark frame subtracted and bad pixels replaced
@@ -66,7 +92,12 @@ emulated Cortex-M7.
 
 ### Breaking
 
-- `AsteropeError` is `#[non_exhaustive]` and has a variant `OutOfScratch`.
+- `AsteropeError` is `#[non_exhaustive]` and has the variants
+  `OutOfScratch`, `TleMalformed`, `TleChecksumMismatch`,
+  `DeepSpaceUnsupported` and `OrbitDecayed`.
+- `lis::Fit`, `lis::Solution`, `detect::BlobShape` and
+  `flight::GyroAiding` have a field more each; code that builds them
+  field by field needs it.
 - `data/hip65.astc` moved to `crates/asterope-catalog/data/hip65.astc`.
 - `StarTracker::catalog` returns a `CatalogStore`, which is the decoded
   catalog or one read in place.

@@ -215,3 +215,81 @@ fn availability_over_an_orbit() {
         );
     }
 }
+
+/// Several heads looking apart: how often at least one of them is clear
+/// of the Sun, the Earth and the Moon. Geometry only, over a year.
+#[test]
+fn heads_looking_apart_are_blind_together_less_often() {
+    use asterope_core::math::{Mat3, Quat};
+    use asterope_core::multihead::{Head, MultiHeadTracker};
+
+    const ONBOARD: &[u8] = include_bytes!("../../../data/flight-14deg.astc");
+    const INDEX: &[u8] = include_bytes!("../../../data/flight-14deg.asti");
+    let camera = Camera::from_fov(1024, 1024, 14.0 * DEG).unwrap();
+    // The body keeps to the orbit: x along the velocity, y along the orbit
+    // normal, z away from the Earth. Each head is tilted 45 degrees up
+    // from the horizon, toward either side of the orbit and backward.
+    let boresights = [
+        Vec3::new(0.0, 1.0, 1.0),
+        Vec3::new(0.0, -1.0, 1.0),
+        Vec3::new(-1.0, 0.0, 1.0),
+    ];
+    let heads = boresights.map(|boresight| {
+        let z = boresight.normalized().unwrap();
+        let x = Vec3::X.cross(z).normalized().unwrap_or(Vec3::Y);
+        let x = if x.norm() > 0.5 {
+            x
+        } else {
+            Vec3::Y.cross(z).normalized().unwrap()
+        };
+        let y = z.cross(x);
+        Head {
+            tracker: StarTracker::in_place(camera, ONBOARD, INDEX).unwrap(),
+            mount: Quat::from_matrix(&Mat3::from_cols(x, y, z)).unwrap(),
+            exclusion: EXCLUSION,
+        }
+    });
+    let multi = MultiHeadTracker::<3>::new(heads).unwrap();
+    let orbit = Orbit::circular(550.0, 53.0 * DEG, 40.0 * DEG, 2_460_400.5);
+    let pointing = Pointing::Local {
+        boresight: Vec3::Z,
+        roll: 0.0,
+    };
+
+    let step = 60.0;
+    let samples = (365.0 * 86_400.0 / step) as usize;
+    let mut open = [0usize; 3];
+    let (mut either, mut any) = (0usize, 0usize);
+    let (mut gap, mut longest_gap) = (0.0f64, 0.0f64);
+    for sample in 0..samples {
+        let time = sample as f64 * step;
+        let (attitude, _) = pointing.attitude(&orbit, time);
+        let (position, _) = orbit.state(time);
+        let blinders = multi.blinders(attitude, position, orbit.julian_date(time));
+        for (count, blinder) in open.iter_mut().zip(blinders) {
+            *count += usize::from(blinder.is_none());
+        }
+        either += usize::from(blinders[0].is_none() || blinders[1].is_none());
+        if blinders.iter().any(Option::is_none) {
+            any += 1;
+            gap = 0.0;
+        } else {
+            gap += step;
+            longest_gap = longest_gap.max(gap);
+        }
+    }
+    let share = |count: usize| 100.0 * count as f64 / samples as f64;
+    println!("| Heads | Clear of the Sun, the Earth and the Moon |");
+    println!("|---|---|");
+    println!("| toward one side of the orbit | {:.2} % |", share(open[0]));
+    println!("| toward the other side | {:.2} % |", share(open[1]));
+    println!("| backward | {:.2} % |", share(open[2]));
+    println!("| either of the two sides | {:.2} % |", share(either));
+    println!(
+        "| any of the three | {:.2} %, longest time with none {:.0} s |",
+        share(any),
+        longest_gap
+    );
+    assert!(either >= open[0].max(open[1]));
+    assert!(any >= either);
+}

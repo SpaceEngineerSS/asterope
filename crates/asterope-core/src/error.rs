@@ -21,6 +21,15 @@ pub enum AsteropeError {
     IndexCatalogMismatch,
     /// The memory lent for a frame is smaller than the frame needs.
     OutOfScratch,
+    /// A two-line element set has a field that cannot be read.
+    TleMalformed,
+    /// A line of a two-line element set does not add up to its check digit.
+    TleChecksumMismatch,
+    /// The orbit's period is 225 minutes or more, which the near-Earth
+    /// model does not cover.
+    DeepSpaceUnsupported,
+    /// The elements no longer describe an orbit at the time asked for.
+    OrbitDecayed,
 }
 
 impl fmt::Display for AsteropeError {
@@ -43,6 +52,12 @@ impl fmt::Display for AsteropeError {
             AsteropeError::IndexCorrupt => "index header is inconsistent",
             AsteropeError::IndexCatalogMismatch => "index was not built from this catalog",
             AsteropeError::OutOfScratch => "working memory is too small for this frame",
+            AsteropeError::TleMalformed => "two-line element set cannot be read",
+            AsteropeError::TleChecksumMismatch => "two-line element set checksum mismatch",
+            AsteropeError::DeepSpaceUnsupported => {
+                "orbits with periods of 225 minutes or more are not supported"
+            }
+            AsteropeError::OrbitDecayed => "elements describe no orbit at this time",
         };
         f.write_str(text)
     }

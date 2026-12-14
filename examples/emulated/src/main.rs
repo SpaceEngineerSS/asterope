@@ -524,7 +524,36 @@ fn patterns(out: &mut Console, per_tick: f64) -> Result<bool, fmt::Error> {
         "pattern table of {} bytes: digest {hash:016x}, equal to the recorded one: {equal}",
         PATTERNS.len()
     )?;
-    Ok(equal)
+
+    // The two frames as two heads, the extended filter and the trail
+    // filter; then an orbit from its element set.
+    restart_clock();
+    let fused = asterope_core::parity::fusion_digest(
+        camera,
+        CATALOG,
+        PATTERNS,
+        [frame(0), frame(1)],
+        asterope_core::math::Vec3::new(0.2 * DEG, -0.1 * DEG, 0.3 * DEG),
+        FRAME_PERIOD,
+        &mut scratch,
+    );
+    let instructions = ticks() as f64 * per_tick;
+    let fused_equal = fused == Ok(FUSION_DIGEST);
+    writeln!(
+        out,
+        "two heads, filter and trails: digest {:016x}, equal to the recorded one: {fused_equal}, instructions: {instructions:.0}",
+        fused.unwrap_or(0)
+    )?;
+    restart_clock();
+    let orbit = asterope_core::parity::sgp4_digest();
+    let instructions = ticks() as f64 * per_tick;
+    let orbit_equal = orbit == Ok(SGP4_DIGEST);
+    writeln!(
+        out,
+        "sgp4: digest {:016x}, equal to the recorded one: {orbit_equal}, instructions: {instructions:.0}",
+        orbit.unwrap_or(0)
+    )?;
+    Ok(equal && fused_equal && orbit_equal)
 }
 
 /// Instructions of the parts of one frame: the background mesh, the

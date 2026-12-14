@@ -59,6 +59,16 @@ attitude to 1.9″ across and 7.9″ about the boresight, from 2.0″ and 15.0�
 for the fixes alone in that test, and lets it grow to 63″ after 10 s
 without stars, 190″ after a minute and 820″ after five.
 
+## With more than one head
+
+| Source | Size | When it applies | From |
+|---|---|---|---|
+| Two heads at right angles, joined star by star | 0.32″, 0.21″, 0.32″ median about the three body axes, against 0.31″, 0.29″, 3.28″ for one head | simulated frames, exact mountings | measured, 29 |
+| Three heads at right angles | 0.21″, 0.20″, 0.20″ | the same | measured, 29 |
+| Mounting of a head known to an angle `m` | up to `m` in the attitude, shared among the heads by their weights | always; the mounting is taken as exact unless a sigma is given | derived: the stars of that head are turned by `m` |
+| Heads exposing at different times | the body rate times the time between them when not carried; with the rate from the last two attitudes, what that rate is wrong by times the time | heads that are not triggered together | derived; 1.1″ to 2.4″ in one sequence at 0.1°/s and 40 ms, inside the reported sigma, 29 |
+| Trails gathered before detection, 3°/s | 5.8″ median across the boresight, against 3.6″ for the trails kept as they are on the frames those still solve | exposures long against the rate | measured, 31 |
+
 ## What 0.2.0 changed
 
 Nothing in the lines above. The detections and attitudes of 0.2.0 are those
@@ -74,7 +84,9 @@ budget; a detector with few bad pixels will rarely have one under a star.
 
 ## What is not in any line
 
-Mounting misalignment and its change with temperature, the detector's own
+The mounting of a camera on a real structure and its change with
+temperature (the filter of `filterx.rs` estimates the mounting of a second
+head against the first, on simulated drift only), the detector's own
 timing jitter, stray light short of blinding, and everything about a real
 lens that the Brown-Conrady and equidistant models do not describe. None of
 these can be measured without hardware, and none is claimed.

@@ -36,6 +36,11 @@ impl<'a> Frame<'a> {
         self.height
     }
 
+    /// The pixels, row by row from the top.
+    pub fn pixels(&self) -> &'a [u16] {
+        self.pixels
+    }
+
     fn at(&self, x: usize, y: usize) -> Option<u16> {
         if x < self.width {
             self.pixels.get(y * self.width + x).copied()
@@ -180,6 +185,10 @@ pub struct BlobShape {
     pub axis_ratio: f64,
     /// Brightest pixel within one pixel of the centroid over the blob peak.
     pub core: f64,
+    /// From one end of a star trail to the other, pixels, as the lit
+    /// footprint shows it; zero for a blob that is not drawn out. Either
+    /// end may be the first.
+    pub trail: (f64, f64),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1235,6 +1244,13 @@ pub fn detect_in(
         let shape = BlobShape {
             axis_ratio: sqrt((major + 1.0 / 12.0) / (minor + 1.0 / 12.0)),
             core: core_brightness(frame, &mesh, x, y) / stats.peak.max(1e-9),
+            trail: if trail {
+                let (along_x, along_y) = stats.major_axis();
+                let length = sqrt(12.0 * (major - minor).max(0.0));
+                (along_x * length, along_y * length)
+            } else {
+                (0.0, 0.0)
+            },
         };
         let detection = Detection {
             shape,

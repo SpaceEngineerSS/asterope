@@ -184,6 +184,12 @@ What bounds each list:
 | Stars around a candidate attitude | the stars of the catalog, or fewer if the caller knows |
 | Matches, observations, weights | `max_detections` |
 
+Besides the lent memory a frame uses stack: 14.2 kB on an emulated
+Cortex-M7 with the tracker on the heap and 10.5 kB in lent memory
+(`docs/validation.md`, section 20). That is 3.2 and 1.6 kB more than
+before a solved attitude carried its whole covariance and a detection the
+extent of its trail.
+
 A lent store that is full returns `OutOfScratch`, and the frame is refused
 with that error; nothing is cut short silently except the list of rejected
 blobs, which is only for diagnosis. Sorting is done in place: the detections
@@ -590,6 +596,43 @@ the trail the same, so the result is the middle of the trail: where the
 star stood at the middle of the exposure, which is the instant the frame's
 attitude refers to.
 
+## Gathering trails before detection (`streak.rs`)
+
+Keeping a trail does not find it. At 3 degrees per second the light of a
+star is spread over 22 pixels and the faint stars no longer rise above the
+threshold pixel by pixel. `matched_filter` replaces each pixel by the mean
+of the pixels along the trail through it: a star's light is all under the
+filter when the filter sits on the middle of the trail, while the noise of
+`n` pixels averages down by `sqrt(n)`. This is the matched filter for a
+line. The mean is written multiplied by a gain of up to 8 so that its
+finer steps survive in whole numbers.
+
+A filtered star is twice as long as its trail and its profile along the
+motion is a triangle with the peak at the middle. Detection with
+`DetectConfig::trails` then finds it as it finds any trail, and its center
+is where the star stood at the middle of the exposure. A hot pixel becomes
+a line one pixel wide and is turned away as a particle track is.
+
+The trail has to be known. `trail_at_boresight` gives it from the body
+rate, `(z x w) T` scaled by the focal length, which a gyro or a tracker
+that is following the stars has. Without either, `common_trail` takes it
+from the frame: the drawn-out detections each have a direction and a
+length from their second moments, and since a trail has no first end the
+directions are averaged as doubled angles, weighted by flux. Fewer than
+three trails, or trails whose doubled directions average under 0.8 of
+their weight, give nothing, and the frame is solved as it is.
+
+Gathering finds more stars and places each less sharply: at 3 degrees per
+second 97.5 % of 1 000 frames lock against 85.2 % with the trails kept,
+with a median error of 5.8 arcseconds across the boresight against 3.6,
+and one solution of the 1 000 more than 0.1 degrees off. That one is the
+right stars fitted badly; none of the 15 000 solutions measured is more
+than 2 degrees off (`docs/validation.md`, section 31).
+
+One vector is used for the whole frame. That is right for a rate across
+the boresight. A turn about the boresight draws arcs that differ over the
+field and is not handled.
+
 ## Gyro filter (`filter.rs`)
 
 A multiplicative extended Kalman filter (Lefferts, Markley and Shuster
@@ -617,6 +660,71 @@ with density `u`.
   away about one honest fix in a million; a wrong identification is off
   by thousands. After five in a row the filter starts again from the fix,
   since it may be the gyro that is wrong.
+
+## The filter with more states (`filterx.rs`)
+
+`AttitudeFilterX` adds to the filter above what a second head and a
+maneuvering body make visible, each only when asked for:
+
+- *Gyro scale factors.* The gyro reads `(1 + s) w + b + noise` axis by
+  axis. The attitude error then obeys
+  `d(dtheta)/dt = -w x dtheta - db - w ds - noise`, with `w ds` taken axis
+  by axis, so the transition matrix gains the column `G diag(w)` for `ds`.
+  The scale factors walk with their own density.
+- *Mountings.* The first head defines the body axes. Each further head `k`
+  has a small rotation `c_k`, in body axes, between where it is said to be
+  mounted and where it is; it walks with a density that stands for the
+  structure bending with heat. The fix of head `k` is its attitude turned
+  into the body axes by the nominal mounting, so its residual is
+  `dtheta + dc_k`: the measurement matrix is an identity in the attitude
+  columns and one in the columns of that head.
+
+The covariance is an 18 by 18 array (attitude, bias, scale, three
+mountings) and states that are not asked for stay exactly zero in it. A
+fix comes with the whole 3 by 3 covariance of its error rotation, which
+for a single head ties the turn about the boresight to the tilt. With
+nothing extra asked for, the filter gives the attitude of the six-state
+one (they agree to rounding in `tests/filter_consistency.rs`).
+
+What the data cannot show is not learned: a scale factor of a body that
+does not turn and the mounting of a head that does not report keep the
+variance they started with.
+
+## Several heads (`multihead.rs`)
+
+One camera knows the turn about its boresight about ten times worse than
+where the boresight points. A second camera looking another way sees that
+turn as a displacement of its stars.
+
+The heads are joined at the level of the star vectors. Each head solves
+its own frame. Its matched stars are turned into the body axes by its
+mounting, and each gets the weight `1 / sigma^2`, with `sigma` the
+direction error the head's own residuals show (and in proportion to the
+centroid weights when the solver uses them; a star more than three sigma
+out has its weight cut in proportion). Wahba's problem for all stars of
+all heads depends on them only through `B = sum(w b r^T)`, so every head
+hands over that 3 by 3 matrix and `F = sum(w (I - b b^T))`. QUEST on the
+sum of the `B` gives the attitude, and the inverse of the sum of the `F`
+its covariance in body axes (Shuster and Oh 1981). No list of stars
+crosses from one head to the next and nothing is allocated.
+
+- *Heads that expose at different times.* The fused attitude refers to
+  one instant. A head's sums are carried to it by the body rate measured
+  between the last two fused attitudes, taken as constant:
+  `B -> dA B`, `F -> dA F dA^T`. Until two attitudes are known there is no
+  rate, and only the frames nearest the instant asked for are joined.
+- *A head that is wrong.* Each head's own sums give its own attitude and
+  covariance. Two heads agree when the rotation between their attitudes,
+  weighed by the sum of their covariances (and of the mounting
+  uncertainty, when one is given), is under a gate; the default of 30 is
+  the one the gyro filter uses. The largest set of heads that agree pair
+  by pair is fused. Among sets of the same size the one nearest the
+  attitude predicted from the last two wins, and then the one with more
+  stars. A head left out is reported `Rejected` and has to find its stars
+  again. Two heads that disagree cannot say which of them is wrong; the
+  prediction decides once there is one.
+- *A head that has lost its stars.* It looks first where the fused
+  attitude puts them, and searches when they are not there.
 
 ## The Sun, the Moon and the planets (`solar.rs`)
 
@@ -674,6 +782,34 @@ nothing. The Earth is tested first, then the Sun, which blinds nothing in
 eclipse, then the Moon. Real stray light comes in gradually and depends on
 the baffle; the angles stand for where a baffle's makers say it stops
 working.
+
+## Two-line elements and SGP4 (`tle.rs`, `sgp4.rs`)
+
+A two-line element set holds mean elements of the SGP4 model, and a
+position comes out of it only through that model. The implementation is
+the near-Earth half of Hoots and Roehrich (1980) in the form of Vallado,
+Crawford, Hujsak and Kelso (2006), with the WGS-72 constants the sets are
+fitted with: the mean motion is converted from Kozai's to Brouwer's,
+secular rates of `J2` and `J4` and the drag terms in powers of time carry
+the elements forward, the long-period terms of `J3` are added, Kepler's
+equation is solved in the equinoctial form, and the short-period terms of
+`J2` give position and velocity. Objects with a period of 225 minutes or
+more need the lunar and solar terms and the resonances of the deep-space
+half, which is not here; they are refused.
+
+Both lines must carry a checksum that agrees. A set that fails is
+refused and nothing is guessed.
+
+The model answers in the frame of the element sets, TEME: the true
+equator of date with the x axis at the mean equinox. `teme_to_j2000`
+turns by the equation of the equinoxes `dpsi cos(eps)` to the true
+equinox, by the IAU 1980 nutation (twenty of the largest of its 106 terms)
+to the mean equator of date, and by the IAU 1976 precession to J2000. The
+frame bias between J2000 and the ICRS, 0.02 arcseconds, is not applied.
+
+The heads, the extended filter, the trail filter and this orbit model are
+parts of the core library only. The command line, the C and Python
+interfaces and the workbench do not reach them yet.
 
 ## Deep catalogs and the wide index (`catalog.rs`, `index/`)
 
@@ -742,6 +878,10 @@ refraction by 5 arcseconds at 15 degrees of altitude.
 - ESA, *The Hipparcos and Tycho Catalogues*, ESA SP-1200, 1997.
 - D. A. Vallado, *Fundamentals of Astrodynamics and Applications*, 4th
   edition, Microcosm Press, 2013.
+- F. R. Hoots, R. L. Roehrich, "Models for Propagation of NORAD Element
+  Sets", Spacetrack Report No. 3, 1980.
+- D. A. Vallado, P. Crawford, R. Hujsak, T. S. Kelso, "Revisiting
+  Spacetrack Report #3", AIAA 2006-6753, 2006.
 - J. Meeus, *Astronomical Algorithms*, 2nd edition, Willmann-Bell, 1998.
 - P. J. Huber, "Robust Estimation of a Location Parameter", *Annals of
   Mathematical Statistics* 35(1), 1964.

@@ -11,8 +11,8 @@
 use alloc::vec::Vec;
 
 use crate::attitude::{
-    attitude_sigma, q_method, quest, radec_roll_from_attitude, svd_method, AttitudeSigma,
-    Observation, RaDecRoll,
+    attitude_covariance, attitude_sigma, q_method, quest, radec_roll_from_attitude, svd_method,
+    AttitudeSigma, Observation, RaDecRoll,
 };
 use crate::catalog::Stars;
 use crate::error::AsteropeError;
@@ -78,6 +78,9 @@ pub struct Fit {
     /// Rotation angle between the QUEST and SVD solutions, radians.
     pub quest_svd_delta: f64,
     pub sigma: Option<AttitudeSigma>,
+    /// Covariance of the error rotation about the sensor axes, square
+    /// radians; `sigma` is the square root of its diagonal.
+    pub covariance: Option<Mat3>,
     /// Bound on the probability that this solution is a coincidence: the
     /// binomial tail for its extra matches times the number of pyramids
     /// verified before it was accepted (Bonferroni).
@@ -102,6 +105,9 @@ pub struct Solution {
     /// Rotation angle between the QUEST and SVD solutions, radians.
     pub quest_svd_delta: f64,
     pub sigma: Option<AttitudeSigma>,
+    /// Covariance of the error rotation about the sensor axes, square
+    /// radians; `sigma` is the square root of its diagonal.
+    pub covariance: Option<Mat3>,
     /// Bound on the probability that this solution is a coincidence: the
     /// binomial tail for its extra matches times the number of pyramids
     /// verified before it was accepted (Bonferroni).
@@ -123,6 +129,7 @@ impl Solution {
             quest_q_method_delta: fit.quest_q_method_delta,
             quest_svd_delta: fit.quest_svd_delta,
             sigma: fit.sigma,
+            covariance: fit.covariance,
             chance_probability: fit.chance_probability,
         }
     }
@@ -140,6 +147,7 @@ impl Solution {
             quest_q_method_delta: self.quest_q_method_delta,
             quest_svd_delta: self.quest_svd_delta,
             sigma: self.sigma,
+            covariance: self.covariance,
             chance_probability: self.chance_probability,
         }
     }
@@ -171,6 +179,7 @@ impl Solution {
         self.quest_q_method_delta = fit.quest_q_method_delta;
         self.quest_svd_delta = fit.quest_svd_delta;
         self.sigma = fit.sigma;
+        self.covariance = fit.covariance;
         true
     }
 }
@@ -295,6 +304,7 @@ pub(crate) fn reweigh<C: Stars>(
     fit.rms_arcsec = sqrt(sum_sq / observations.len().max(1) as f64) / ARCSEC;
     fit.lambda_max = solved.lambda_max;
     fit.sigma = attitude_sigma(observations, unit_sigma);
+    fit.covariance = attitude_covariance(observations, unit_sigma);
     Ok(true)
 }
 
@@ -781,6 +791,7 @@ impl<C: Stars> Scene<'_, C> {
             quest_q_method_delta,
             quest_svd_delta,
             sigma: attitude_sigma(fitted, star_sigma),
+            covariance: attitude_covariance(fitted, star_sigma),
             chance_probability,
         }))
     }

@@ -123,13 +123,19 @@ fn inverse_iteration(k: &[[f64; 4]; 4], lambda: f64, q: Quat) -> Option<Quat> {
 /// nearly coincide). Two inverse-iteration steps on `K - lambda_max I` restore
 /// the lost digits; they do not change which solution is selected.
 pub fn quest(observations: &[Observation]) -> Result<QuestSolution, AsteropeError> {
-    let profile = attitude_profile(observations)?;
-    let (lambda, iterations) = lambda_max(&terms(&profile));
+    quest_profile(&attitude_profile(observations)?)
+}
+
+/// [`quest`] from the attitude profile of the observations, which is all
+/// it needs of them: profiles of several sets, each weighted by its share,
+/// add up to the profile of them all.
+pub fn quest_profile(profile: &Profile) -> Result<QuestSolution, AsteropeError> {
+    let (lambda, iterations) = lambda_max(&terms(profile));
     if !lambda.is_finite() {
         return Err(AsteropeError::DegenerateGeometry);
     }
     let k = profile.davenport_k();
-    let mut q = solve_for_lambda(&profile, lambda)?;
+    let mut q = solve_for_lambda(profile, lambda)?;
     for _ in 0..2 {
         if let Some(refined) = inverse_iteration(&k, lambda, q) {
             q = refined;

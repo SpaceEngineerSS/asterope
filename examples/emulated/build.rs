@@ -80,16 +80,23 @@ fn main() {
     )
     .unwrap();
     fs::write(out.join("patterns.astp"), table.as_bytes()).unwrap();
-    let digest = fs::read_to_string(root.join("data/parity/pattern.txt")).unwrap();
+    let recorded = |name: &str| {
+        println!("cargo:rerun-if-changed=../../data/parity/{name}.txt");
+        fs::read_to_string(root.join(format!("data/parity/{name}.txt")))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
     fs::write(
         out.join("pattern.rs"),
         format!(
-            "pub const PATTERN_DIGEST: u64 = 0x{};\n",
-            digest.trim()
+            "pub const PATTERN_DIGEST: u64 = 0x{};\npub const FUSION_DIGEST: u64 = 0x{};\npub const SGP4_DIGEST: u64 = 0x{};\n",
+            recorded("pattern"),
+            recorded("multihead"),
+            recorded("sgp4"),
         ),
     )
     .unwrap();
-    println!("cargo:rerun-if-changed=../../data/parity/pattern.txt");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=link.x");
     println!(

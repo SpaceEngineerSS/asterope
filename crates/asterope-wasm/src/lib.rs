@@ -257,6 +257,16 @@ pub fn pattern_parity_digest() -> Result<String, JsError> {
     engine::pattern_parity_digest().map_err(|message| JsError::new(&message))
 }
 
+#[wasm_bindgen(js_name = multiheadParityDigest)]
+pub fn multihead_parity_digest() -> Result<String, JsError> {
+    engine::multihead_parity_digest().map_err(|message| JsError::new(&message))
+}
+
+#[wasm_bindgen(js_name = sgp4ParityDigest)]
+pub fn sgp4_parity_digest() -> Result<String, JsError> {
+    engine::sgp4_parity_digest().map_err(|message| JsError::new(&message))
+}
+
 #[wasm_bindgen(js_name = parityDigest)]
 pub fn parity_digest() -> Result<String, JsError> {
     engine::parity_digest().map_err(|message| JsError::new(&message))

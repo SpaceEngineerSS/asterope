@@ -14,6 +14,7 @@ use crate::math::{
 use crate::pipeline::{solve_frame, SolverConfig};
 use crate::rng::{derive_seed, Rng};
 use crate::sim::{render_sources, simulate, PointSource, SensorModel, StrayLight};
+use crate::streak::{common_trail, matched_filter, trail_at_boresight, MAX_TRAIL, MIN_TRAIL};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scenario {
@@ -99,6 +100,42 @@ pub fn run_trial_onboard<'i>(
     master_seed: u64,
     trial: u64,
 ) -> Result<TrialOutcome, AsteropeError> {
+    run_trial_streaks(
+        sky,
+        catalog,
+        index,
+        scenario,
+        master_seed,
+        trial,
+        Streaks::AsFound,
+    )
+}
+
+/// What is done about star trails before a trial's frame is solved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Streaks {
+    /// Nothing: the frame is solved as it is.
+    AsFound,
+    /// The trails are gathered along the motion the body rate gives, as a
+    /// gyro or a tracker that is following the stars would know it.
+    Known,
+    /// The trails are gathered along the direction the bright trails of
+    /// the frame itself agree on; when they agree on none, nothing is done.
+    Estimated,
+}
+
+/// [`run_trial_onboard`] with the frame passed through the matched filter
+/// for star trails first (`crate::streak`). The frame and the truth are
+/// those of the same seed and trial without it.
+pub fn run_trial_streaks<'i>(
+    sky: &Catalog,
+    catalog: &Catalog,
+    index: impl Into<IndexRef<'i>>,
+    scenario: &Scenario,
+    master_seed: u64,
+    trial: u64,
+    streaks: Streaks,
+) -> Result<TrialOutcome, AsteropeError> {
     let seed = derive_seed(master_seed, trial);
     let mut rng = Rng::new(seed);
     let truth_q = rng.unit_quat();
@@ -116,7 +153,37 @@ pub fn run_trial_onboard<'i>(
         rng.next_u64(),
     )?;
     let view = Frame::new(frame.width, frame.height, &frame.pixels)?;
-    let result = solve_frame(&view, &scenario.camera, index, catalog, &scenario.solver)?;
+    let trail = match streaks {
+        Streaks::AsFound => None,
+        Streaks::Known => Some(trail_at_boresight(
+            &scenario.camera,
+            sensor.body_rate,
+            sensor.exposure,
+        )),
+        Streaks::Estimated => {
+            let detect_config = DetectConfig {
+                trails: true,
+                ..scenario.solver.detect
+            };
+            common_trail(&detect(&view, &detect_config)?.detections)
+        }
+    };
+    let long = trail.filter(|(dx, dy)| (MIN_TRAIL..=MAX_TRAIL).contains(&hypot(*dx, *dy)));
+    let result = match long {
+        Some(trail) => {
+            let mut gathered = alloc::vec![0u16; frame.pixels.len()];
+            let gain = matched_filter(&view, trail, &mut gathered)?;
+            let gathered = Frame::new(frame.width, frame.height, &gathered)?;
+            let mut solver = scenario.solver;
+            solver.detect.trails = true;
+            solver.detect.saturation = solver.detect.saturation.saturating_mul(gain);
+            // A gathered star is twice as long as its trail.
+            let grown = (2.0 * hypot(trail.0, trail.1) * 8.0) as u32;
+            solver.detect.max_area = solver.detect.max_area.max(grown);
+            solve_frame(&gathered, &scenario.camera, index, catalog, &solver)?
+        }
+        None => solve_frame(&view, &scenario.camera, index, catalog, &scenario.solver)?,
+    };
 
     let mut outcome = TrialOutcome {
         seed,
