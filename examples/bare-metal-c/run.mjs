@@ -22,8 +22,14 @@ const slashes = (file) => file.split(path.sep).join('/');
 const emulated = path.join(root, 'examples/emulated');
 execFileSync('cargo', ['build', '--release'], { cwd: emulated, stdio: 'inherit' });
 const builds = path.join(emulated, 'target', target, 'release/build');
+// Cargo keeps a build script's output in build/<name>-<hash>/out, and from
+// 1.9x in build/<name>/<hash>/out.
 const rendered = readdirSync(builds)
-  .map((name) => path.join(builds, name, 'out'))
+  .flatMap((name) => {
+    const dir = path.join(builds, name);
+    const below = statSync(dir).isDirectory() ? readdirSync(dir).map((hash) => path.join(dir, hash, 'out')) : [];
+    return [path.join(dir, 'out'), ...below];
+  })
   .filter((out) => existsSync(path.join(out, 'expected.rs')))
   .sort((a, b) => statSync(path.join(b, 'expected.rs')).mtimeMs - statSync(path.join(a, 'expected.rs')).mtimeMs)[0];
 if (!rendered) {
