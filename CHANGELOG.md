@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-15)
 
 The flight core without an allocator, and less than half the work a frame.
 Detections and attitudes are the bits of 0.1.0: the recorded digest of the
